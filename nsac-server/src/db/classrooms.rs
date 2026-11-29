@@ -28,13 +28,13 @@ pub const ROOM_MESSAGE_EDIT_WINDOW_SECS: i64 = 15 * 60;
 pub const ANNOUNCEMENT_PUSH_MAX_PER_HOUR: i64 = 3;
 pub const ANNOUNCEMENT_PUSH_MAX_PER_DAY: i64 = 8;
 
-/// Adaptive quorum: `clamp(ceil(0.6 * member_count), 3, 10)`.
+/// Adaptive quorum: `clamp(ceil(sqrt(member_count)), 3, 6)`.
 pub fn adaptive_quorum(member_count: i64) -> i64 {
     if member_count <= 0 {
         return 3;
     }
-    let raw = ((member_count as f64) * 0.6).ceil() as i64;
-    raw.clamp(3, 10)
+    let raw = (member_count as f64).sqrt().ceil() as i64;
+    raw.clamp(3, 6)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2836,13 +2836,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adaptive_quorum_respects_floor_3_and_cap_10() {
+    fn adaptive_quorum_respects_floor_3_and_cap_6() {
+        assert_eq!(adaptive_quorum(0), 3);
         assert_eq!(adaptive_quorum(1), 3);
         assert_eq!(adaptive_quorum(5), 3);
-        assert_eq!(adaptive_quorum(6), 4);
-        assert_eq!(adaptive_quorum(10), 6);
-        assert_eq!(adaptive_quorum(15), 9);
-        assert_eq!(adaptive_quorum(17), 10);
-        assert_eq!(adaptive_quorum(35), 10);
+        assert_eq!(adaptive_quorum(6), 3);
+        assert_eq!(adaptive_quorum(9), 3);
+        assert_eq!(adaptive_quorum(10), 4);
+        assert_eq!(adaptive_quorum(15), 4);
+        assert_eq!(adaptive_quorum(16), 4);
+        assert_eq!(adaptive_quorum(17), 5);
+        assert_eq!(adaptive_quorum(19), 5);
+        assert_eq!(adaptive_quorum(25), 5);
+        assert_eq!(adaptive_quorum(26), 6);
+        assert_eq!(adaptive_quorum(40), 6);
     }
 }

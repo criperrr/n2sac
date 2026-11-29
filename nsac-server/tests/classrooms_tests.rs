@@ -169,21 +169,21 @@ async fn room_lifecycle_min_members_public_election_zipped_media_and_dual_chats(
     .await;
     assert_eq!(vote_status, StatusCode::FORBIDDEN);
 
-    // 2. Add 6th student (> 5): room becomes functional with adaptive quorum = ceil(0.6 * 6) = 4.
+    // 2. Add 6th student (> 5): room becomes functional with adaptive quorum = ceil(sqrt(6)) = 3.
     let s6 = create_student(&state, &format!("roomtest_{suffix}_6@unesp.br"), &class_code).await;
     students.push(s6);
 
     let (status, body) = json_req(&router, "GET", "/api/v1/classrooms/me", &students[0].1, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["room"]["is_functional"], true);
-    assert_eq!(body["data"]["room"]["quorum"], 4);
+    assert_eq!(body["data"]["room"]["quorum"], 3);
 
-    // 3. Public (non-secret) approval voting: students 1..4 vote for student 0 -> student 0 elected!
+    // 3. Public (non-secret) approval voting: students 1..3 vote for student 0 -> student 0 elected!
     let rep_id = students[0].0;
     let rep_tok = students[0].1.clone();
     let regular_tok = students[5].1.clone();
 
-    for s in &students[1..=4] {
+    for s in &students[1..=3] {
         let (st, _) = json_req(
             &router,
             "POST",
@@ -201,8 +201,8 @@ async fn room_lifecycle_min_members_public_election_zipped_media_and_dual_chats(
     let top = &election["data"]["candidates"][0];
     assert_eq!(top["account_id"], rep_id);
     assert_eq!(top["is_representative"], true);
-    assert_eq!(top["vote_count"], 4);
-    assert_eq!(top["voters"].as_array().map(|v| v.len()), Some(4));
+    assert_eq!(top["vote_count"], 3);
+    assert_eq!(top["voters"].as_array().map(|v| v.len()), Some(3));
 
     // 4. Non-representative CANNOT post announcements or edit room appearance.
     let (st, _) = json_req(
@@ -318,7 +318,7 @@ async fn room_lifecycle_min_members_public_election_zipped_media_and_dual_chats(
     assert_eq!(st, StatusCode::OK);
     assert_eq!(del_fcm["data"]["has_fcm_token"], false);
 
-    // 8. Instant revocation: withdrawing 1 vote drops rep_id from 4 -> 3 (< quorum 4).
+    // 8. Instant revocation: withdrawing 1 vote drops rep_id from 3 -> 2 (< quorum 3).
     let (st, after_revoke) = json_req(
         &router,
         "DELETE",
