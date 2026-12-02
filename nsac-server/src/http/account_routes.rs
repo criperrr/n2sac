@@ -152,7 +152,13 @@ pub struct UpdateNotificationPreferencesRequest {
     #[serde(default)]
     pub announcements_enabled: Option<bool>,
     #[serde(default)]
+    pub dev_announcements_enabled: Option<bool>,
+    #[serde(default)]
     pub social_enabled: Option<bool>,
+    #[serde(default)]
+    pub social_messages_enabled: Option<bool>,
+    #[serde(default)]
+    pub social_follows_enabled: Option<bool>,
     #[serde(default)]
     pub room_chat_mode: Option<String>,
     #[serde(default)]
@@ -190,7 +196,10 @@ pub async fn put_notification_preferences(
             account_id,
             body.grades_enabled,
             body.announcements_enabled,
+            body.dev_announcements_enabled,
             body.social_enabled,
+            body.social_messages_enabled,
+            body.social_follows_enabled,
             body.room_chat_mode.as_deref(),
             body.room_offtopic_mode.as_deref(),
         )

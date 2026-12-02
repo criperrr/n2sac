@@ -579,6 +579,10 @@ pub struct RankingPreferences {
     pub discoverable: bool,
     /// Never exposed anywhere: out of the ranking, search and profiles.
     pub invisible: bool,
+    /// Allow other users to view who follows me (default true, Instagram-style).
+    pub show_followers_list: bool,
+    /// Allow other users to view who I follow (default true, Instagram-style).
+    pub show_following_list: bool,
     pub has_decided: bool,
     pub updated_at: DateTime<Utc>,
 }
@@ -593,6 +597,8 @@ struct RankingPrefRow {
     public_profile: bool,
     discoverable: bool,
     invisible: bool,
+    show_followers_list: bool,
+    show_following_list: bool,
     has_decided: bool,
     updated_at: DateTime<Utc>,
 }
@@ -608,13 +614,15 @@ impl From<RankingPrefRow> for RankingPreferences {
             public_profile: r.public_profile,
             discoverable: r.discoverable,
             invisible: r.invisible,
+            show_followers_list: r.show_followers_list,
+            show_following_list: r.show_following_list,
             has_decided: r.has_decided,
             updated_at: r.updated_at,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct AccountTagBadge {
     pub slug: String,
     pub label: String,
@@ -896,7 +904,8 @@ impl RankingRepo {
         let row = sqlx::query_as::<_, RankingPrefRow>(
             r#"
             SELECT account_id, opted_in, hide_name, display_name, show_avatar, public_profile,
-                   discoverable, invisible, has_decided, updated_at
+                   discoverable, invisible, show_followers_list, show_following_list,
+                   has_decided, updated_at
             FROM account_ranking_preferences
             WHERE account_id = $1
             "#,
@@ -916,6 +925,8 @@ impl RankingRepo {
                 public_profile: false,
                 discoverable: false,
                 invisible: false,
+                show_followers_list: true,
+                show_following_list: true,
                 has_decided: false,
                 updated_at: Utc::now(),
             },
@@ -986,7 +997,8 @@ impl RankingRepo {
                 has_decided = TRUE,
                 updated_at = NOW()
             RETURNING account_id, opted_in, hide_name, display_name, show_avatar, public_profile,
-                      discoverable, invisible, has_decided, updated_at
+                      discoverable, invisible, show_followers_list, show_following_list,
+                      has_decided, updated_at
             "#,
         )
         .bind(account_id)
@@ -1004,22 +1016,33 @@ impl RankingRepo {
     /// Account-wide exposure settings. Invisible mode wins over everything: it leaves the ranking,
     /// turns search, photo and public profile off, and counts as a hand-made visibility choice
     /// (so re-joining the ranking later doesn't silently re-expose the photo/profile).
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_privacy(
         &self,
         account_id: i64,
         discoverable: Option<bool>,
         invisible: Option<bool>,
+        public_profile: Option<bool>,
+        show_avatar: Option<bool>,
+        show_followers_list: Option<bool>,
+        show_following_list: Option<bool>,
     ) -> Result<RankingPreferences, ServerError> {
         let row = sqlx::query_as::<_, RankingPrefRow>(
             r#"
             INSERT INTO account_ranking_preferences (
-                account_id, discoverable, invisible, visibility_customized, has_decided, updated_at
+                account_id, discoverable, invisible, public_profile, show_avatar,
+                show_followers_list, show_following_list,
+                visibility_customized, has_decided, updated_at
             )
             VALUES (
                 $1,
                 COALESCE($2::boolean, FALSE) AND NOT COALESCE($3::boolean, FALSE),
                 COALESCE($3::boolean, FALSE),
-                COALESCE($3::boolean, FALSE),
+                COALESCE($4::boolean, FALSE) AND NOT COALESCE($3::boolean, FALSE),
+                COALESCE($5::boolean, FALSE) AND NOT COALESCE($3::boolean, FALSE),
+                COALESCE($6::boolean, TRUE),
+                COALESCE($7::boolean, TRUE),
+                (COALESCE($3::boolean, FALSE) OR $4::boolean IS NOT NULL OR $5::boolean IS NOT NULL),
                 COALESCE($3::boolean, FALSE),
                 NOW()
             )
@@ -1031,21 +1054,34 @@ impl RankingRepo {
                 END,
                 opted_in = account_ranking_preferences.opted_in
                     AND NOT COALESCE($3::boolean, account_ranking_preferences.invisible),
-                show_avatar = account_ranking_preferences.show_avatar
-                    AND NOT COALESCE($3::boolean, account_ranking_preferences.invisible),
-                public_profile = account_ranking_preferences.public_profile
-                    AND NOT COALESCE($3::boolean, account_ranking_preferences.invisible),
+                public_profile = CASE
+                    WHEN COALESCE($3::boolean, account_ranking_preferences.invisible) THEN FALSE
+                    ELSE COALESCE($4::boolean, account_ranking_preferences.public_profile)
+                END,
+                show_avatar = CASE
+                    WHEN COALESCE($3::boolean, account_ranking_preferences.invisible) THEN FALSE
+                    ELSE COALESCE($5::boolean, account_ranking_preferences.show_avatar)
+                END,
+                show_followers_list = COALESCE($6::boolean, account_ranking_preferences.show_followers_list),
+                show_following_list = COALESCE($7::boolean, account_ranking_preferences.show_following_list),
                 visibility_customized = account_ranking_preferences.visibility_customized
-                    OR COALESCE($3::boolean, FALSE),
+                    OR COALESCE($3::boolean, FALSE)
+                    OR $4::boolean IS NOT NULL
+                    OR $5::boolean IS NOT NULL,
                 has_decided = account_ranking_preferences.has_decided OR COALESCE($3::boolean, FALSE),
                 updated_at = NOW()
             RETURNING account_id, opted_in, hide_name, display_name, show_avatar, public_profile,
-                      discoverable, invisible, has_decided, updated_at
+                      discoverable, invisible, show_followers_list, show_following_list,
+                      has_decided, updated_at
             "#,
         )
         .bind(account_id)
         .bind(discoverable)
         .bind(invisible)
+        .bind(public_profile)
+        .bind(show_avatar)
+        .bind(show_followers_list)
+        .bind(show_following_list)
         .fetch_one(&self.pool)
         .await?;
         Ok(RankingPreferences::from(row))
@@ -1288,6 +1324,51 @@ impl RankingRepo {
             tags_by_account,
             canonical_subject_names,
         })
+    }
+
+    /// Resolves `INI1..=INI3` accounts into `INI{1..3}[AB]` for `school_year` and persists
+    /// the resolved subclass into `accounts.class_code` whenever the account's current
+    /// `accounts.class_code` belongs to the same INI grade level.
+    pub async fn sync_ini_ab_accounts_for_year(
+        &self,
+        school_year: i32,
+    ) -> Result<u64, ServerError> {
+        let dataset = self.load_year_dataset(school_year).await?;
+        let mut ids: Vec<i64> = Vec::new();
+        let mut codes: Vec<String> = Vec::new();
+
+        for (&account_id, acc) in &dataset.accounts {
+            if let Some((_, Some(_))) = parse_ini_grade_and_sub(&acc.class_code) {
+                ids.push(account_id);
+                codes.push(acc.class_code.clone());
+            }
+        }
+
+        if ids.is_empty() {
+            return Ok(0);
+        }
+
+        let now = Utc::now();
+        let res = sqlx::query(
+            r#"
+            UPDATE accounts AS a
+            SET class_code = u.new_code,
+                updated_at = $3
+            FROM UNNEST($1::bigint[], $2::text[]) AS u(id, new_code)
+            WHERE a.id = u.id
+              AND a.active = TRUE
+              AND a.class_code IS NOT NULL
+              AND LEFT(UPPER(TRIM(a.class_code)), 4) = LEFT(u.new_code, 4)
+              AND UPPER(TRIM(a.class_code)) <> u.new_code
+            "#,
+        )
+        .bind(&ids)
+        .bind(&codes)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(res.rows_affected())
     }
 
     /// Loads per-requester social edges (both-direction blocks + mutual accepted friends).
@@ -6098,6 +6179,8 @@ mod tests {
             public_profile: true,
             discoverable: true,
             invisible: false,
+            show_followers_list: true,
+            show_following_list: true,
             has_decided: true,
             updated_at: Utc::now(),
         }

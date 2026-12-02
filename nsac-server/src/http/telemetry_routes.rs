@@ -100,7 +100,7 @@ pub async fn ingest_telemetry(
     Json(payload): Json<TelemetryIngestRequest>,
 ) -> Result<(StatusCode, Json<TelemetryIngestResponse>), StatusCode> {
     let event_type = match payload.event_type.as_str() {
-        "performance" | "crash" => payload.event_type.as_str(),
+        "performance" | "crash" | "usage" => payload.event_type.as_str(),
         _ => return Err(StatusCode::BAD_REQUEST),
     };
 

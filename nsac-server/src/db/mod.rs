@@ -12,6 +12,8 @@ pub mod classrooms;
 pub mod sentinel;
 pub mod snapshots;
 pub mod social;
+pub mod surveys;
+pub mod web_push;
 
 pub use accounts::{
     AccountRepo, AccountSummary, CTI_CLASSES, DecryptedAccountSecrets, normalize_class_code,
@@ -33,3 +35,7 @@ pub use ranking::{
 pub use sentinel::{GradePostingEvent, NewGradePostingEvent, SentinelClassState, SentinelRepo};
 pub use snapshots::{SnapshotRecord, SnapshotRepo, compute_strong_etag};
 pub use social::SocialRepo;
+pub use surveys::SurveyRepo;
+pub use web_push::{
+    UpsertWebPushSubscription, WebPushRepo, WebPushSubscriptionRecord, WebPushSubscriptionSummary,
+};

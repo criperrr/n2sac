@@ -250,7 +250,7 @@ pub async fn oauth_callback(
     let repo = state.connections();
 
     if provider == ConnectionProvider::Steam {
-        let verified = match complete_steam_openid_callback(&pairs).await {
+        let verified = match complete_steam_openid_callback(&pairs, raw_state).await {
             Ok(v) => v,
             Err(_) => return done_redirect("steam", "error", 0),
         };

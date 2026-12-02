@@ -16,6 +16,7 @@ pub mod ports;
 pub mod realtime;
 pub mod sentinel;
 pub mod state;
+pub mod web_push;
 
 use sqlx::PgPool;
 

@@ -1,7 +1,9 @@
 //! HTTP & SSE routes for Class Rooms (Announcements, Class Chat, Off-Topic, Representative Election).
 
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path, RawQuery, State};
@@ -160,6 +162,24 @@ pub async fn get_election(
     Ok(ok_json(payload))
 }
 
+const VOTE_NOTIFY_COOLDOWN: Duration = Duration::from_secs(60);
+
+fn should_notify_representative_vote(voter_id: i64, candidate_id: i64, now: Instant) -> bool {
+    static LAST_NOTIFIED: OnceLock<Mutex<HashMap<(i64, i64), Instant>>> = OnceLock::new();
+    let mutex = LAST_NOTIFIED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() > 256 {
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < VOTE_NOTIFY_COOLDOWN);
+    }
+    if let Some(&prev) = map.get(&(voter_id, candidate_id))
+        && now.saturating_duration_since(prev) < VOTE_NOTIFY_COOLDOWN
+    {
+        return false;
+    }
+    map.insert((voter_id, candidate_id), now);
+    true
+}
+
 /// POST /api/v1/classrooms/me/representatives/votes/{candidate_id}
 pub async fn post_representative_vote(
     State(state): State<AppState>,
@@ -167,7 +187,7 @@ pub async fn post_representative_vote(
     Path(candidate_id): Path<i64>,
 ) -> Result<Response, ServerError> {
     let viewer = user_account_id(&principal)?;
-    let payload = state.classrooms().cast_vote(viewer, candidate_id).await?;
+    let (payload, newly_cast) = state.classrooms().cast_vote(viewer, candidate_id).await?;
     state.caches.invalidate_all_rankings().await;
     state.realtime.publish(
         payload.room.id,
@@ -175,6 +195,91 @@ pub async fn post_representative_vote(
             room_id: payload.room.id,
         },
     );
+
+    if newly_cast
+        && (state.fcm.is_enabled() || state.web_push.is_enabled())
+        && should_notify_representative_vote(viewer, candidate_id, Instant::now())
+    {
+        let voter_label = payload
+            .candidates
+            .iter()
+            .find(|c| c.account_id == viewer)
+            .map(|c| c.display_label.clone())
+            .unwrap_or_else(|| "Um colega".to_string());
+        let (total_votes, is_representative) = payload
+            .candidates
+            .iter()
+            .find(|c| c.account_id == candidate_id)
+            .map(|c| (c.vote_count, c.is_representative))
+            .unwrap_or((1, false));
+        let class_code = payload.room.class_code.clone();
+        let quorum = payload.room.quorum;
+        let st = state.clone();
+
+        tokio::spawn(async move {
+            if st.fcm.is_enabled()
+                && let Ok(Some(token)) = st.social().account_fcm_token(candidate_id).await
+                && let Ok(FcmDeliveryOutcome::Unregistered) = st
+                    .fcm
+                    .send_representative_vote_notification(
+                        &token,
+                        &class_code,
+                        viewer,
+                        &voter_label,
+                        total_votes,
+                        quorum,
+                        is_representative,
+                    )
+                    .await
+            {
+                let _ = st
+                    .accounts()
+                    .update_fcm_token(candidate_id, None, st.clock.now())
+                    .await;
+            }
+
+            if st.web_push.is_enabled()
+                && let Ok(subs) = st.web_push_repo().list_for_account(candidate_id).await
+            {
+                let now = st.clock.now();
+                let repo = st.web_push_repo();
+                for sub in subs {
+                    let target = crate::web_push::WebPushTarget {
+                        endpoint: &sub.endpoint,
+                        p256dh: &sub.p256dh,
+                        auth: &sub.auth,
+                        supports_declarative: sub.supports_declarative,
+                    };
+                    match st
+                        .web_push
+                        .send_representative_vote_notification(
+                            &target,
+                            &class_code,
+                            viewer,
+                            &voter_label,
+                            total_votes,
+                            quorum,
+                            is_representative,
+                        )
+                        .await
+                    {
+                        Ok(crate::web_push::WebPushDeliveryOutcome::Delivered { .. }) => {
+                            let _ = repo.mark_delivery_success(sub.id, now).await;
+                        }
+                        Ok(crate::web_push::WebPushDeliveryOutcome::Gone { .. }) => {
+                            let _ = repo.delete_by_endpoint_any(&sub.endpoint).await;
+                        }
+                        Ok(crate::web_push::WebPushDeliveryOutcome::TransientFailure { .. })
+                        | Err(_) => {
+                            let _ = repo.mark_delivery_failure(sub.id).await;
+                        }
+                        Ok(crate::web_push::WebPushDeliveryOutcome::Disabled) => {}
+                    }
+                }
+            }
+        });
+    }
+
     Ok(ok_json(payload))
 }
 
@@ -389,8 +494,8 @@ pub async fn post_announcement(
         .realtime
         .bump_and_notify(room.id, "announcements", item.rev);
 
-    // Spawn high-priority FCM push fan-out to classmates (if notify_push = true).
-    if item.notify_push && state.fcm.is_enabled() {
+    // Spawn high-priority FCM + Web Push fan-out to classmates (if notify_push = true).
+    if item.notify_push && (state.fcm.is_enabled() || state.web_push.is_enabled()) {
         let st = state.clone();
         let class_code = room.class_code.clone();
         let ann_id = item.id;
@@ -399,43 +504,95 @@ pub async fn post_announcement(
         let title = item.title.clone();
         let preview = format_preview(&item.body, item.attachment_url.is_some());
         tokio::spawn(async move {
-            let Ok(targets) = st
-                .classrooms()
-                .list_announcement_push_targets(&class_code, viewer)
-                .await
-            else {
-                return;
-            };
-            stream::iter(targets)
-                .for_each_concurrent(8, |(target_id, token)| {
-                    let st = st.clone();
-                    let class_code = class_code.clone();
-                    let author_label = author_label.clone();
-                    let cat = cat.clone();
-                    let title = title.clone();
-                    let preview = preview.clone();
-                    async move {
-                        if let Ok(FcmDeliveryOutcome::Unregistered) = st
-                            .fcm
-                            .send_announcement_notification(
-                                &token,
-                                &class_code,
-                                ann_id,
-                                &author_label,
-                                &cat,
-                                &title,
-                                &preview,
-                            )
-                            .await
-                        {
-                            let _ = st
-                                .accounts()
-                                .update_fcm_token(target_id, None, st.clock.now())
-                                .await;
+            if st.fcm.is_enabled()
+                && let Ok(targets) = st
+                    .classrooms()
+                    .list_announcement_push_targets(&class_code, viewer)
+                    .await
+            {
+                stream::iter(targets)
+                    .for_each_concurrent(8, |(target_id, token)| {
+                        let st = st.clone();
+                        let class_code = class_code.clone();
+                        let author_label = author_label.clone();
+                        let cat = cat.clone();
+                        let title = title.clone();
+                        let preview = preview.clone();
+                        async move {
+                            if let Ok(FcmDeliveryOutcome::Unregistered) = st
+                                .fcm
+                                .send_announcement_notification(
+                                    &token,
+                                    &class_code,
+                                    ann_id,
+                                    &author_label,
+                                    &cat,
+                                    &title,
+                                    &preview,
+                                )
+                                .await
+                            {
+                                let _ = st
+                                    .accounts()
+                                    .update_fcm_token(target_id, None, st.clock.now())
+                                    .await;
+                            }
                         }
-                    }
-                })
-                .await;
+                    })
+                    .await;
+            }
+
+            if st.web_push.is_enabled()
+                && let Ok(subs) = st
+                    .web_push_repo()
+                    .list_announcement_targets(&class_code, viewer)
+                    .await
+            {
+                let now = st.clock.now();
+                stream::iter(subs)
+                    .for_each_concurrent(8, |sub| {
+                        let st = st.clone();
+                        let class_code = class_code.clone();
+                        let author_label = author_label.clone();
+                        let cat = cat.clone();
+                        let title = title.clone();
+                        let preview = preview.clone();
+                        async move {
+                            let target = crate::web_push::WebPushTarget {
+                                endpoint: &sub.endpoint,
+                                p256dh: &sub.p256dh,
+                                auth: &sub.auth,
+                                supports_declarative: sub.supports_declarative,
+                            };
+                            match st
+                                .web_push
+                                .send_announcement_notification(
+                                    &target,
+                                    &class_code,
+                                    ann_id,
+                                    &author_label,
+                                    &cat,
+                                    &title,
+                                    &preview,
+                                )
+                                .await
+                            {
+                                Ok(crate::web_push::WebPushDeliveryOutcome::Delivered { .. }) => {
+                                    let _ = st.web_push_repo().mark_delivery_success(sub.id, now).await;
+                                }
+                                Ok(crate::web_push::WebPushDeliveryOutcome::Gone { .. }) => {
+                                    let _ = st.web_push_repo().delete_by_endpoint_any(&sub.endpoint).await;
+                                }
+                                Ok(crate::web_push::WebPushDeliveryOutcome::TransientFailure { .. })
+                                | Err(_) => {
+                                    let _ = st.web_push_repo().mark_delivery_failure(sub.id).await;
+                                }
+                                Ok(crate::web_push::WebPushDeliveryOutcome::Disabled) => {}
+                            }
+                        }
+                    })
+                    .await;
+            }
         });
     }
 
@@ -619,8 +776,8 @@ pub async fn post_channel_message(
         .realtime
         .bump_and_notify(room.id, kind.as_str(), payload.message.rev);
 
-    // Smart FCM push: only notify classmates whose preference matches ('all', or 'mentions' on direct reply).
-    if state.fcm.is_enabled() {
+    // Smart FCM + Web Push: only notify classmates whose preference matches ('all', or 'mentions' on direct reply).
+    if state.fcm.is_enabled() || state.web_push.is_enabled() {
         let st = state.clone();
         let class_code = room.class_code.clone();
         let chan_str = kind.as_str().to_string();
@@ -631,58 +788,108 @@ pub async fn post_channel_message(
             payload.message.attachment_url.is_some(),
         );
         tokio::spawn(async move {
-            let Ok(targets) = st
-                .classrooms()
-                .list_room_chat_push_targets(&class_code, viewer)
-                .await
-            else {
-                return;
-            };
-            let eligible: Vec<(i64, String)> = targets
-                .into_iter()
-                .filter(|t| {
-                    let mode = if kind == ClassroomChannelKind::OffTopic {
-                        t.room_offtopic_mode.as_str()
-                    } else {
-                        t.room_chat_mode.as_str()
-                    };
-                    match mode {
-                        "all" => true,
-                        "mentions" => reply_target_sender == Some(t.account_id),
-                        _ => false,
-                    }
-                })
-                .map(|t| (t.account_id, t.fcm_token))
-                .collect();
-
-            stream::iter(eligible)
-                .for_each_concurrent(8, |(target_id, token)| {
-                    let st = st.clone();
-                    let class_code = class_code.clone();
-                    let chan_str = chan_str.clone();
-                    let sender_label = sender_label.clone();
-                    let preview = preview.clone();
-                    async move {
-                        if let Ok(FcmDeliveryOutcome::Unregistered) = st
-                            .fcm
-                            .send_classroom_chat_notification(
-                                &token,
-                                &class_code,
-                                &chan_str,
-                                msg_id,
-                                &sender_label,
-                                &preview,
-                            )
-                            .await
-                        {
-                            let _ = st
-                                .accounts()
-                                .update_fcm_token(target_id, None, st.clock.now())
-                                .await;
+            if st.fcm.is_enabled()
+                && let Ok(targets) = st
+                    .classrooms()
+                    .list_room_chat_push_targets(&class_code, viewer)
+                    .await
+            {
+                let eligible: Vec<(i64, String)> = targets
+                    .into_iter()
+                    .filter(|t| {
+                        let mode = if kind == ClassroomChannelKind::OffTopic {
+                            t.room_offtopic_mode.as_str()
+                        } else {
+                            t.room_chat_mode.as_str()
+                        };
+                        match mode {
+                            "all" => true,
+                            "mentions" => reply_target_sender == Some(t.account_id),
+                            _ => false,
                         }
-                    }
-                })
-                .await;
+                    })
+                    .map(|t| (t.account_id, t.fcm_token))
+                    .collect();
+
+                stream::iter(eligible)
+                    .for_each_concurrent(8, |(target_id, token)| {
+                        let st = st.clone();
+                        let class_code = class_code.clone();
+                        let chan_str = chan_str.clone();
+                        let sender_label = sender_label.clone();
+                        let preview = preview.clone();
+                        async move {
+                            if let Ok(FcmDeliveryOutcome::Unregistered) = st
+                                .fcm
+                                .send_classroom_chat_notification(
+                                    &token,
+                                    &class_code,
+                                    &chan_str,
+                                    msg_id,
+                                    &sender_label,
+                                    &preview,
+                                )
+                                .await
+                            {
+                                let _ = st
+                                    .accounts()
+                                    .update_fcm_token(target_id, None, st.clock.now())
+                                    .await;
+                            }
+                        }
+                    })
+                    .await;
+            }
+
+            if st.web_push.is_enabled()
+                && let Ok(subs) = st
+                    .web_push_repo()
+                    .list_room_chat_targets(&class_code, viewer, &chan_str, reply_target_sender)
+                    .await
+            {
+                let now = st.clock.now();
+                stream::iter(subs)
+                    .for_each_concurrent(8, |sub| {
+                        let st = st.clone();
+                        let class_code = class_code.clone();
+                        let chan_str = chan_str.clone();
+                        let sender_label = sender_label.clone();
+                        let preview = preview.clone();
+                        async move {
+                            let target = crate::web_push::WebPushTarget {
+                                endpoint: &sub.endpoint,
+                                p256dh: &sub.p256dh,
+                                auth: &sub.auth,
+                                supports_declarative: sub.supports_declarative,
+                            };
+                            match st
+                                .web_push
+                                .send_classroom_chat_notification(
+                                    &target,
+                                    &class_code,
+                                    &chan_str,
+                                    msg_id,
+                                    &sender_label,
+                                    &preview,
+                                )
+                                .await
+                            {
+                                Ok(crate::web_push::WebPushDeliveryOutcome::Delivered { .. }) => {
+                                    let _ = st.web_push_repo().mark_delivery_success(sub.id, now).await;
+                                }
+                                Ok(crate::web_push::WebPushDeliveryOutcome::Gone { .. }) => {
+                                    let _ = st.web_push_repo().delete_by_endpoint_any(&sub.endpoint).await;
+                                }
+                                Ok(crate::web_push::WebPushDeliveryOutcome::TransientFailure { .. })
+                                | Err(_) => {
+                                    let _ = st.web_push_repo().mark_delivery_failure(sub.id).await;
+                                }
+                                Ok(crate::web_push::WebPushDeliveryOutcome::Disabled) => {}
+                            }
+                        }
+                    })
+                    .await;
+            }
         });
     }
 

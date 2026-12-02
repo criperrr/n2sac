@@ -43,47 +43,88 @@ fn spawn_social_push(
     body: String,
     kind: &'static str,
 ) {
-    if !state.fcm.is_enabled() {
+    if !state.fcm.is_enabled() && !state.web_push.is_enabled() {
         return;
     }
     tokio::spawn(async move {
-        let Ok(Some(token)) = state.social().account_fcm_token(recipient_id).await else {
-            return;
-        };
-        match state
-            .fcm
-            .send_social_notification(&token, &title, &body, kind, actor_id, &actor_label)
+        if !state
+            .classrooms()
+            .is_social_push_enabled(recipient_id, kind)
             .await
+            .unwrap_or(true)
         {
-            Ok(FcmDeliveryOutcome::Delivered { .. }) => {}
-            Ok(FcmDeliveryOutcome::Unregistered) => {
-                tracing::info!(
-                    recipient_id = recipient_id,
-                    kind = kind,
-                    "Clearing unregistered FCM token after social push 404"
-                );
-                let _ = state
-                    .accounts()
-                    .update_fcm_token(recipient_id, None, state.clock.now())
-                    .await;
+            return;
+        }
+        if state.fcm.is_enabled()
+            && let Ok(Some(token)) = state.social().account_fcm_token(recipient_id).await
+        {
+            match state
+                .fcm
+                .send_social_notification(&token, &title, &body, kind, actor_id, &actor_label)
+                .await
+            {
+                Ok(FcmDeliveryOutcome::Delivered { .. }) => {}
+                Ok(FcmDeliveryOutcome::Unregistered) => {
+                    tracing::info!(
+                        recipient_id = recipient_id,
+                        kind = kind,
+                        "Clearing unregistered FCM token after social push 404"
+                    );
+                    let _ = state
+                        .accounts()
+                        .update_fcm_token(recipient_id, None, state.clock.now())
+                        .await;
+                }
+                Ok(FcmDeliveryOutcome::TransientFailure { status, detail }) => {
+                    tracing::warn!(
+                        recipient_id = recipient_id,
+                        kind = kind,
+                        status = status,
+                        detail = %detail,
+                        "Social FCM push transient failure"
+                    );
+                }
+                Ok(FcmDeliveryOutcome::Disabled) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        recipient_id = recipient_id,
+                        kind = kind,
+                        error = %err,
+                        "Social FCM push failed"
+                    );
+                }
             }
-            Ok(FcmDeliveryOutcome::TransientFailure { status, detail }) => {
-                tracing::warn!(
-                    recipient_id = recipient_id,
-                    kind = kind,
-                    status = status,
-                    detail = %detail,
-                    "Social FCM push transient failure"
-                );
-            }
-            Ok(FcmDeliveryOutcome::Disabled) => {}
-            Err(err) => {
-                tracing::warn!(
-                    recipient_id = recipient_id,
-                    kind = kind,
-                    error = %err,
-                    "Social FCM push failed"
-                );
+        }
+
+        if state.web_push.is_enabled()
+            && let Ok(subs) = state.web_push_repo().list_for_account(recipient_id).await
+        {
+            let now = state.clock.now();
+            let repo = state.web_push_repo();
+            for sub in subs {
+                let target = crate::web_push::WebPushTarget {
+                    endpoint: &sub.endpoint,
+                    p256dh: &sub.p256dh,
+                    auth: &sub.auth,
+                    supports_declarative: sub.supports_declarative,
+                };
+                match state
+                    .web_push
+                    .send_social_notification(&target, &title, &body, kind, actor_id, &actor_label)
+                    .await
+                {
+                    Ok(crate::web_push::WebPushDeliveryOutcome::Delivered { .. }) => {
+                        let _ = repo.mark_delivery_success(sub.id, now).await;
+                    }
+                    Ok(crate::web_push::WebPushDeliveryOutcome::Gone { .. }) => {
+                        let _ = repo.delete_by_endpoint_any(&sub.endpoint).await;
+                    }
+                    Ok(crate::web_push::WebPushDeliveryOutcome::TransientFailure { .. })
+                    | Err(_) => {
+                        let _ = repo.mark_delivery_failure(sub.id).await;
+                    }
+                    Ok(crate::web_push::WebPushDeliveryOutcome::Disabled) => {}
+                }
             }
         }
     });

@@ -119,6 +119,7 @@ fn make_sim_config(
         nsac_max_concurrent_requests: max_concurrent,
         sentinel,
         fcm,
+        web_push: nsac_server::web_push::WebPushConfig::disabled(),
         cache: CacheConfig {
             boletim_ttl_secs: 300,
             snapshot_ttl_secs: 300,

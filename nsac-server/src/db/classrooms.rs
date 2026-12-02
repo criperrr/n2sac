@@ -143,11 +143,21 @@ fn format_tag_word(word: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct NotificationPreferences {
     pub grades_enabled: bool,
     pub announcements_enabled: bool,
+    #[serde(default = "default_true")]
+    pub dev_announcements_enabled: bool,
     pub social_enabled: bool,
+    #[serde(default = "default_true")]
+    pub social_messages_enabled: bool,
+    #[serde(default = "default_true")]
+    pub social_follows_enabled: bool,
     pub room_chat_mode: String,
     pub room_offtopic_mode: String,
     pub updated_at: DateTime<Utc>,
@@ -158,7 +168,10 @@ impl Default for NotificationPreferences {
         Self {
             grades_enabled: true,
             announcements_enabled: true,
+            dev_announcements_enabled: true,
             social_enabled: true,
+            social_messages_enabled: true,
+            social_follows_enabled: true,
             room_chat_mode: "mentions".to_string(),
             room_offtopic_mode: "muted".to_string(),
             updated_at: Utc::now(),
@@ -386,6 +399,7 @@ impl ClassMemberRow {
             public_profile: self.public_profile,
             discoverable: self.discoverable,
             invisible: self.invisible,
+            ..crate::db::profiles::Visibility::default()
         };
         vis.avatar_visible()
             .then_some(self.avatar_version)
@@ -498,6 +512,42 @@ impl ClassroomsRepo {
         .await?;
 
         let school_year = latest_year.unwrap_or_else(|| Utc::now().year());
+
+        // If the account still has an unresolved INI grade (`INI1`, `INI2`, `INI3`),
+        // attempt to resolve and persist its `INI{1..3}[AB]` subclass before opening a room.
+        let class_code = if matches!(class_code.as_str(), "INI1" | "INI2" | "INI3") {
+            match crate::db::ranking::RankingRepo::new(self.pool.clone())
+                .sync_ini_ab_accounts_for_year(school_year)
+                .await
+            {
+                Ok(updated) if updated > 0 => {
+                    let refreshed: Option<Option<String>> = sqlx::query_scalar(
+                        "SELECT class_code FROM accounts WHERE id = $1 AND active = TRUE",
+                    )
+                    .bind(account_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+                    refreshed
+                        .flatten()
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(class_code)
+                }
+                Ok(_) => class_code,
+                Err(err) => {
+                    tracing::warn!(
+                        account_id,
+                        school_year,
+                        error = %err,
+                        "Failed to sync INI A/B subclass during classroom resolution"
+                    );
+                    class_code
+                }
+            }
+        } else {
+            class_code
+        };
+
         let id = self.ensure_room(&class_code, school_year).await?;
         Ok(ResolvedClassroom {
             id,
@@ -808,7 +858,7 @@ impl ClassroomsRepo {
         &self,
         voter_id: i64,
         candidate_id: i64,
-    ) -> Result<ElectionStatePayload, ServerError> {
+    ) -> Result<(ElectionStatePayload, bool), ServerError> {
         if voter_id == candidate_id {
             return Err(user_err(
                 ErrorCode::InvalidParams,
@@ -885,7 +935,8 @@ impl ClassroomsRepo {
         Self::recalculate_representatives(&mut tx, room.id, &room.class_code, quorum).await?;
         tx.commit().await?;
 
-        self.get_election_state(voter_id).await
+        let payload = self.get_election_state(voter_id).await?;
+        Ok((payload, !already_voted))
     }
 
     pub async fn revoke_vote(
@@ -2721,13 +2772,31 @@ impl ClassroomsRepo {
         Ok(enabled.unwrap_or(true))
     }
 
+    pub async fn is_social_push_enabled(
+        &self,
+        account_id: i64,
+        kind: &str,
+    ) -> Result<bool, ServerError> {
+        let query = if kind == "chat_message" {
+            "SELECT social_messages_enabled FROM account_notification_preferences WHERE account_id = $1"
+        } else {
+            "SELECT social_follows_enabled FROM account_notification_preferences WHERE account_id = $1"
+        };
+        let enabled: Option<bool> = sqlx::query_scalar(query)
+            .bind(account_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(enabled.unwrap_or(true))
+    }
+
     pub async fn get_notification_preferences(
         &self,
         account_id: i64,
     ) -> Result<NotificationPreferences, ServerError> {
-        let row: Option<(bool, bool, bool, String, String, DateTime<Utc>)> = sqlx::query_as(
+        let row: Option<NotificationPreferences> = sqlx::query_as(
             r#"
-            SELECT grades_enabled, announcements_enabled, social_enabled,
+            SELECT grades_enabled, announcements_enabled, dev_announcements_enabled,
+                   social_enabled, social_messages_enabled, social_follows_enabled,
                    room_chat_mode, room_offtopic_mode, updated_at
             FROM account_notification_preferences
             WHERE account_id = $1
@@ -2737,32 +2806,19 @@ impl ClassroomsRepo {
         .fetch_optional(&self.pool)
         .await?;
 
-        Ok(match row {
-            Some((
-                grades_enabled,
-                announcements_enabled,
-                social_enabled,
-                room_chat_mode,
-                room_offtopic_mode,
-                updated_at,
-            )) => NotificationPreferences {
-                grades_enabled,
-                announcements_enabled,
-                social_enabled,
-                room_chat_mode,
-                room_offtopic_mode,
-                updated_at,
-            },
-            None => NotificationPreferences::default(),
-        })
+        Ok(row.unwrap_or_default())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_notification_preferences(
         &self,
         account_id: i64,
         grades_enabled: Option<bool>,
         announcements_enabled: Option<bool>,
+        dev_announcements_enabled: Option<bool>,
         social_enabled: Option<bool>,
+        social_messages_enabled: Option<bool>,
+        social_follows_enabled: Option<bool>,
         room_chat_mode: Option<&str>,
         room_offtopic_mode: Option<&str>,
     ) -> Result<NotificationPreferences, ServerError> {
@@ -2792,19 +2848,31 @@ impl ClassroomsRepo {
 
         let grades = grades_enabled.unwrap_or(current.grades_enabled);
         let announcements = announcements_enabled.unwrap_or(current.announcements_enabled);
-        let social = social_enabled.unwrap_or(current.social_enabled);
+        let dev_announcements =
+            dev_announcements_enabled.unwrap_or(current.dev_announcements_enabled);
+        let social_messages = social_messages_enabled
+            .or(social_enabled)
+            .unwrap_or(current.social_messages_enabled);
+        let social_follows = social_follows_enabled
+            .or(social_enabled)
+            .unwrap_or(current.social_follows_enabled);
+        let social = social_messages || social_follows;
 
         let updated_at: DateTime<Utc> = sqlx::query_scalar(
             r#"
             INSERT INTO account_notification_preferences (
-                account_id, grades_enabled, announcements_enabled, social_enabled,
+                account_id, grades_enabled, announcements_enabled, dev_announcements_enabled,
+                social_enabled, social_messages_enabled, social_follows_enabled,
                 room_chat_mode, room_offtopic_mode, updated_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, NOW())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
             ON CONFLICT (account_id) DO UPDATE SET
                 grades_enabled = EXCLUDED.grades_enabled,
                 announcements_enabled = EXCLUDED.announcements_enabled,
+                dev_announcements_enabled = EXCLUDED.dev_announcements_enabled,
                 social_enabled = EXCLUDED.social_enabled,
+                social_messages_enabled = EXCLUDED.social_messages_enabled,
+                social_follows_enabled = EXCLUDED.social_follows_enabled,
                 room_chat_mode = EXCLUDED.room_chat_mode,
                 room_offtopic_mode = EXCLUDED.room_offtopic_mode,
                 updated_at = NOW()
@@ -2814,7 +2882,10 @@ impl ClassroomsRepo {
         .bind(account_id)
         .bind(grades)
         .bind(announcements)
+        .bind(dev_announcements)
         .bind(social)
+        .bind(social_messages)
+        .bind(social_follows)
         .bind(&chat_mode)
         .bind(&offtopic_mode)
         .fetch_one(&self.pool)
@@ -2823,7 +2894,10 @@ impl ClassroomsRepo {
         Ok(NotificationPreferences {
             grades_enabled: grades,
             announcements_enabled: announcements,
+            dev_announcements_enabled: dev_announcements,
             social_enabled: social,
+            social_messages_enabled: social_messages,
+            social_follows_enabled: social_follows,
             room_chat_mode: chat_mode,
             room_offtopic_mode: offtopic_mode,
             updated_at,

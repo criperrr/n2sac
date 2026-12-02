@@ -209,10 +209,31 @@ async fn fetch_and_persist_boletim(
             .await;
     }
 
-    if let Some(code) = canonical
+    let raw_code = canonical
         .current_class_code()
-        .and_then(normalize_class_code)
+        .and_then(normalize_class_code);
+    if raw_code.as_deref().is_some_and(|c| c.starts_with("INI"))
+        && let Some(latest_year) = canonical.data.iter().map(|y| i32::from(y.year)).max()
+        && let Err(err) = state.ranking().sync_ini_ab_accounts_for_year(latest_year).await
     {
+        tracing::warn!(
+            account_id,
+            school_year = latest_year,
+            error = %err,
+            "Failed to sync INI A/B subclass after boletim refresh"
+        );
+    }
+
+    let resolved_code = state
+        .accounts()
+        .find_by_id(account_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|a| a.class_code)
+        .or(raw_code);
+
+    if let Some(code) = resolved_code {
         let fresh_hash = nsac_core::sentinel::compute_class_grade_hash(&canonical);
         if let Ok(Some(mut st)) = state.sentinel().get_class_state(&code).await
             && st.last_class_hash.as_deref() != Some(fresh_hash.as_str())
@@ -619,6 +640,21 @@ pub async fn create_ficha_pdf_link(
                 .is_ok()
             {
                 state.caches.invalidate_all_rankings().await;
+                let state_bg = state.clone();
+                let sync_year = chrono::Datelike::year(&now);
+                tokio::spawn(async move {
+                    if let Err(err) = state_bg
+                        .ranking()
+                        .sync_ini_ab_accounts_for_year(sync_year)
+                        .await
+                    {
+                        tracing::warn!(
+                            school_year = sync_year,
+                            error = %err,
+                            "Failed to sync INI A/B subclasses after ficha_class_hint discovery"
+                        );
+                    }
+                });
             }
         }
     }

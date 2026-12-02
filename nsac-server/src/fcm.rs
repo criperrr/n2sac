@@ -187,6 +187,16 @@ struct FcmSocialData<'a> {
 }
 
 #[derive(Debug, Serialize)]
+struct FcmRepresentativeVoteData<'a> {
+    kind: &'static str,
+    class_code: &'a str,
+    voter_id: String,
+    voter_label: &'a str,
+    total_votes: String,
+    quorum: String,
+}
+
+#[derive(Debug, Serialize)]
 struct FcmAnnouncementData<'a> {
     kind: &'static str,
     class_code: &'a str,
@@ -521,6 +531,96 @@ impl FcmClient {
         self.dispatch_payload(&payload, "class_announcement").await
     }
 
+    /// Dispatches a high-priority developer announcement alert with dedicated `dev_announcement` deep-link.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_dev_announcement_notification(
+        &self,
+        fcm_token: &str,
+        announcement_id: i64,
+        author_label: &str,
+        category: &str,
+        title: &str,
+        body_preview: &str,
+    ) -> Result<FcmDeliveryOutcome, ServerError> {
+        let notif_title = if title.trim().is_empty() {
+            "Novidade • n²sac Dev".to_string()
+        } else {
+            format!("n²sac Dev: {}", title.trim())
+        };
+        let notif_body = format!("{author_label}: {body_preview}");
+
+        let payload = FcmGenericSendRequest {
+            message: FcmGenericMessage {
+                token: fcm_token,
+                notification: FcmNotification {
+                    title: notif_title,
+                    body: notif_body,
+                },
+                data: FcmAnnouncementData {
+                    kind: "dev_announcement",
+                    class_code: "n²sac Dev",
+                    announcement_id: announcement_id.to_string(),
+                    author_label,
+                    category,
+                },
+                android: FcmAndroidConfig {
+                    priority: "high",
+                    ttl: "86400s",
+                    notification: FcmAndroidNotification {
+                        channel_id: CHANNEL_ANNOUNCEMENTS,
+                        notification_priority: "PRIORITY_MAX",
+                        visibility: "PUBLIC",
+                        default_sound: true,
+                        default_vibrate_timings: true,
+                        tag: Some(format!("dev-announcement-{announcement_id}")),
+                    },
+                },
+            },
+        };
+
+        self.dispatch_payload(&payload, "dev_announcement").await
+    }
+
+    /// Dispatches a one-shot in-app survey invitation notification to a user device.
+    pub async fn send_survey_invite_notification(
+        &self,
+        fcm_token: &str,
+        survey_id: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<FcmDeliveryOutcome, ServerError> {
+        let payload = FcmGenericSendRequest {
+            message: FcmGenericMessage {
+                token: fcm_token,
+                notification: FcmNotification {
+                    title: title.to_string(),
+                    body: body.to_string(),
+                },
+                data: FcmAnnouncementData {
+                    kind: "survey_invite",
+                    class_code: "n²sac",
+                    announcement_id: survey_id.to_string(),
+                    author_label: "n²sac",
+                    category: "survey",
+                },
+                android: FcmAndroidConfig {
+                    priority: "high",
+                    ttl: "86400s",
+                    notification: FcmAndroidNotification {
+                        channel_id: CHANNEL_ANNOUNCEMENTS,
+                        notification_priority: "PRIORITY_MAX",
+                        visibility: "PUBLIC",
+                        default_sound: true,
+                        default_vibrate_timings: true,
+                        tag: Some(format!("survey-{survey_id}")),
+                    },
+                },
+            },
+        };
+
+        self.dispatch_payload(&payload, "survey_invite").await
+    }
+
     /// Dispatches a class group chat / off-topic notification (respecting channel priority).
     #[allow(clippy::too_many_arguments)]
     pub async fn send_classroom_chat_notification(
@@ -619,6 +719,61 @@ impl FcmClient {
         };
 
         self.dispatch_payload(&payload, kind).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_representative_vote_notification(
+        &self,
+        fcm_token: &str,
+        class_code: &str,
+        voter_id: i64,
+        voter_label: &str,
+        total_votes: i64,
+        quorum: i64,
+        is_representative: bool,
+    ) -> Result<FcmDeliveryOutcome, ServerError> {
+        let title = if is_representative && total_votes == quorum {
+            format!("Você foi eleito(a) representante da {class_code}!")
+        } else {
+            format!("Novo voto para representante • {class_code}")
+        };
+        let body = if is_representative {
+            format!(
+                "{voter_label} votou em você! Você está entre os representantes da {class_code} ({total_votes} votos)."
+            )
+        } else {
+            format!(
+                "{voter_label} votou em você na eleição da {class_code} ({total_votes}/{quorum} votos)."
+            )
+        };
+        let payload = FcmGenericSendRequest {
+            message: FcmGenericMessage {
+                token: fcm_token,
+                notification: FcmNotification { title, body },
+                data: FcmRepresentativeVoteData {
+                    kind: "representative_vote",
+                    class_code,
+                    voter_id: voter_id.to_string(),
+                    voter_label,
+                    total_votes: total_votes.to_string(),
+                    quorum: quorum.to_string(),
+                },
+                android: FcmAndroidConfig {
+                    priority: "high",
+                    ttl: "3600s",
+                    notification: FcmAndroidNotification {
+                        channel_id: "n2sac-announcements-v1",
+                        notification_priority: "PRIORITY_HIGH",
+                        visibility: "PUBLIC",
+                        default_sound: true,
+                        default_vibrate_timings: true,
+                        tag: Some(format!("rep-vote-{class_code}-{voter_id}")),
+                    },
+                },
+            },
+        };
+
+        self.dispatch_payload(&payload, "representative_vote").await
     }
 
     async fn acquire_access_token(&self) -> Result<String, FcmDeliveryOutcome> {

@@ -34,6 +34,9 @@ url.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
 base64 = "0.22"
+aes-gcm.workspace = true
+hkdf = "0.12"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "arithmetic"] }
 flate2 = "1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 

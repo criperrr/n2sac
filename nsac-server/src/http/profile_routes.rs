@@ -7,25 +7,33 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration as ChronoDuration, Utc};
+use nsac_core::error::ErrorCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::FromRow;
 use zeroize::Zeroizing;
 
 use crate::auth::{DualAuth, Principal};
 use crate::connections::oauth::{generate_random_token, pkce_challenge_s256, public_base_url};
 use crate::error::ServerError;
-use crate::db::profiles::{self, ProfileImage};
+use crate::db::profiles::{
+    self, OwnProfileRow, ProfileImage, ProfileThemePayload, UpsertOwnProfile,
+    fallback_theme_from_accent, parse_stored_profile_theme, sanitize_hex_color,
+    sanitize_profile_theme, sanitize_theme_source,
+};
 use crate::db::ranking::{
-    avatar_path, derive_official_name_from_email, email_name_needs_verification,
+    AccountTagBadge, avatar_path, derive_official_name_from_email, email_name_needs_verification,
     format_student_label,
 };
 use crate::db::moderation::{ModerationRepo, ReportKind, ReportOutcome, Restriction};
-use crate::db::social::{FollowEdgeStatus, RelationshipStatus};
+use crate::db::social::{FollowEdgeStatus, ProfileFollowListKind, RelationshipStatus};
 use crate::media::{ProfileMediaKind, sanitize_profile_image};
 use crate::http::envelope::{ApiSuccess, etag_matches_if_none_match, ok_json};
 use crate::state::AppState;
 
+
+fn default_allow_theme_copy() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfilePayload {
@@ -33,8 +41,21 @@ pub struct UserProfilePayload {
     pub first_name: String,
     pub display_name: Option<String>,
     pub bio: Option<String>,
+    pub accent_hex: Option<String>,
+    #[serde(default)]
+    pub theme_enabled: bool,
+    #[serde(default)]
+    pub theme_source: Option<String>,
+    #[serde(default)]
+    pub profile_theme: Option<ProfileThemePayload>,
+    #[serde(default = "default_allow_theme_copy")]
+    pub allow_theme_copy: bool,
+    #[serde(default)]
+    pub theme_copies_count: i32,
     pub avatar_data_url: Option<String>,
     pub banner_data_url: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<AccountTagBadge>,
     /// Active community-moderation restrictions on the viewer's own content.
     #[serde(default)]
     pub restrictions: Vec<Restriction>,
@@ -92,22 +113,128 @@ fn resolve_default_official_name(email: &str, verified_official_name: Option<&st
 pub struct UpdateProfileRequest {
     pub display_name: Option<String>,
     pub bio: Option<String>,
+    #[serde(default)]
+    pub accent_hex: Option<String>,
     pub avatar_data_url: Option<String>,
     pub banner_data_url: Option<String>,
+    #[serde(default)]
+    pub theme_enabled: Option<bool>,
+    #[serde(default)]
+    pub theme_source: Option<String>,
+    #[serde(default)]
+    pub profile_theme: Option<ProfileThemePayload>,
+    #[serde(default)]
+    pub allow_theme_copy: Option<bool>,
 }
 
-#[derive(FromRow)]
-struct ProfileRow {
-    display_name: Option<String>,
-    bio: Option<String>,
-    avatar_data_url: Option<String>,
-    banner_data_url: Option<String>,
+struct IncomingThemeUpdate {
+    accent_hex: Option<String>,
+    theme_enabled: Option<bool>,
+    theme_source: Option<String>,
+    profile_theme: Option<ProfileThemePayload>,
+    allow_theme_copy: Option<bool>,
+}
+
+struct StoredThemeState {
+    theme_source: Option<String>,
+    profile_theme: Option<ProfileThemePayload>,
+    allow_theme_copy: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct ResolvedThemeUpdate {
+    accent_hex: Option<String>,
+    theme_enabled: bool,
+    theme_source: Option<String>,
+    profile_theme: Option<ProfileThemePayload>,
+    allow_theme_copy: bool,
+}
+
+fn resolve_profile_theme_update(
+    incoming: IncomingThemeUpdate,
+    stored: StoredThemeState,
+) -> ResolvedThemeUpdate {
+    let cleaned_accent = incoming.accent_hex.as_deref().and_then(sanitize_hex_color);
+    let sanitized_theme = incoming.profile_theme.and_then(sanitize_profile_theme);
+    let sanitized_source = sanitize_theme_source(incoming.theme_source);
+    let allow_theme_copy = incoming.allow_theme_copy.unwrap_or(stored.allow_theme_copy);
+
+    match incoming.theme_enabled {
+        Some(true) => {
+            let resolved_theme = sanitized_theme
+                .or_else(|| cleaned_accent.as_deref().and_then(fallback_theme_from_accent))
+                .or(stored.profile_theme);
+            if let Some(theme) = resolved_theme {
+                ResolvedThemeUpdate {
+                    accent_hex: Some(theme.seed_hex.clone()),
+                    theme_enabled: true,
+                    theme_source: sanitized_source
+                        .or(stored.theme_source)
+                        .or_else(|| Some("theme".to_string())),
+                    profile_theme: Some(theme),
+                    allow_theme_copy,
+                }
+            } else {
+                ResolvedThemeUpdate {
+                    accent_hex: None,
+                    theme_enabled: false,
+                    theme_source: sanitized_source.or(stored.theme_source),
+                    profile_theme: None,
+                    allow_theme_copy,
+                }
+            }
+        }
+        Some(false) => ResolvedThemeUpdate {
+            accent_hex: None,
+            theme_enabled: false,
+            theme_source: sanitized_source.or(stored.theme_source),
+            profile_theme: sanitized_theme.or(stored.profile_theme),
+            allow_theme_copy,
+        },
+        None => {
+            if let Some(theme) = sanitized_theme {
+                ResolvedThemeUpdate {
+                    accent_hex: Some(theme.seed_hex.clone()),
+                    theme_enabled: true,
+                    theme_source: sanitized_source
+                        .or(stored.theme_source)
+                        .or_else(|| Some("theme".to_string())),
+                    profile_theme: Some(theme),
+                    allow_theme_copy,
+                }
+            } else if let Some(accent) = cleaned_accent {
+                // Legacy clients sending only `accent_hex` remain 100% compatible; preserve richer
+                // stored theme metadata when the seed color is unchanged.
+                let preserved = stored
+                    .profile_theme
+                    .filter(|t| t.seed_hex == accent)
+                    .or_else(|| fallback_theme_from_accent(&accent));
+                ResolvedThemeUpdate {
+                    accent_hex: Some(accent),
+                    theme_enabled: true,
+                    theme_source: sanitized_source
+                        .or(stored.theme_source)
+                        .or_else(|| Some("theme".to_string())),
+                    profile_theme: preserved,
+                    allow_theme_copy,
+                }
+            } else {
+                ResolvedThemeUpdate {
+                    accent_hex: None,
+                    theme_enabled: false,
+                    theme_source: sanitized_source.or(stored.theme_source),
+                    profile_theme: stored.profile_theme,
+                    allow_theme_copy,
+                }
+            }
+        }
+    }
 }
 
 async fn build_user_profile_payload(
     state: &AppState,
     account_id: i64,
-    row: Option<ProfileRow>,
+    row: Option<OwnProfileRow>,
 ) -> Result<UserProfilePayload, ServerError> {
     let (email, verified_official_name): (String, Option<String>) = sqlx::query_as(
         "SELECT nsac_email, verified_official_name FROM accounts WHERE id = $1",
@@ -119,12 +246,42 @@ async fn build_user_profile_payload(
     let first_name = resolve_default_official_name(&email, verified_official_name.as_deref());
     let official_name_needs_verification =
         verified_official_name.is_none() && email_name_needs_verification(&email);
-    let restrictions = state.moderation().restrictions(account_id).await?;
+    let mod_repo = state.moderation();
+    let (restrictions, tags) = tokio::try_join!(
+        mod_repo.restrictions(account_id),
+        profiles::account_tags(&state.db, account_id),
+    )?;
     let google_oauth_client_id = configured_google_client_id();
 
-    let (display_name, bio, avatar_data_url, banner_data_url) = match row {
-        Some(r) => (r.display_name, r.bio, r.avatar_data_url, r.banner_data_url),
-        None => (None, None, None, None),
+    let (
+        display_name,
+        bio,
+        accent_hex,
+        theme_enabled,
+        theme_source,
+        profile_theme,
+        allow_theme_copy,
+        theme_copies_count,
+        avatar_data_url,
+        banner_data_url,
+    ) = match row {
+        Some(r) => {
+            let profile_theme = parse_stored_profile_theme(r.profile_theme_json)
+                .or_else(|| r.accent_hex.as_deref().and_then(fallback_theme_from_accent));
+            (
+                r.display_name,
+                r.bio,
+                r.accent_hex,
+                r.theme_enabled,
+                r.theme_source,
+                profile_theme,
+                r.allow_theme_copy,
+                r.theme_copies_count,
+                r.avatar_data_url,
+                r.banner_data_url,
+            )
+        }
+        None => (None, None, None, false, None, None, true, 0, None, None),
     };
 
     Ok(UserProfilePayload {
@@ -132,8 +289,15 @@ async fn build_user_profile_payload(
         first_name,
         display_name,
         bio,
+        accent_hex,
+        theme_enabled,
+        theme_source,
+        profile_theme,
+        allow_theme_copy,
+        theme_copies_count,
         avatar_data_url,
         banner_data_url,
+        tags,
         restrictions,
         verified_official_name,
         official_name_needs_verification,
@@ -150,17 +314,7 @@ pub async fn get_profile(
         Principal::Service(_) => return Err(ServerError::unauthorized("User session required")),
     };
 
-    let row = sqlx::query_as::<_, ProfileRow>(
-        r#"
-        SELECT display_name, bio, avatar_data_url, banner_data_url
-        FROM account_profiles
-        WHERE account_id = $1
-        "#,
-    )
-    .bind(account_id)
-    .fetch_optional(&state.db)
-    .await?;
-
+    let row = profiles::own_profile(&state.db, account_id).await?;
     let payload = build_user_profile_payload(&state, account_id, row).await?;
 
     Ok(Json(ApiSuccess {
@@ -187,13 +341,7 @@ pub async fn verify_google_name(
 
     let _clean_name = verify_and_persist_google_id_token(&state, account_id, id_token).await?;
 
-    let row = sqlx::query_as::<_, ProfileRow>(
-        "SELECT display_name, bio, avatar_data_url, banner_data_url FROM account_profiles WHERE account_id = $1",
-    )
-    .bind(account_id)
-    .fetch_optional(&state.db)
-    .await?;
-
+    let row = profiles::own_profile(&state.db, account_id).await?;
     let payload = build_user_profile_payload(&state, account_id, row).await?;
 
     Ok(Json(ApiSuccess {
@@ -536,15 +684,40 @@ pub async fn put_profile(
         Principal::Service(_) => return Err(ServerError::unauthorized("User session required")),
     };
 
-    let stored = sqlx::query_as::<_, ProfileRow>(
-        "SELECT display_name, bio, avatar_data_url, banner_data_url FROM account_profiles WHERE account_id = $1",
-    )
-    .bind(account_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let (stored_name, stored_bio, stored_avatar, stored_banner) = match stored {
-        Some(r) => (r.display_name, r.bio, r.avatar_data_url, r.banner_data_url),
-        None => (None, None, None, None),
+    let stored = profiles::own_profile(&state.db, account_id).await?;
+    let (
+        stored_name,
+        stored_bio,
+        stored_avatar,
+        stored_banner,
+        stored_theme_state,
+    ) = match stored {
+        Some(r) => {
+            let stored_theme = parse_stored_profile_theme(r.profile_theme_json)
+                .or_else(|| r.accent_hex.as_deref().and_then(fallback_theme_from_accent));
+            (
+                r.display_name,
+                r.bio,
+                r.avatar_data_url,
+                r.banner_data_url,
+                StoredThemeState {
+                    theme_source: r.theme_source,
+                    profile_theme: stored_theme,
+                    allow_theme_copy: r.allow_theme_copy,
+                },
+            )
+        }
+        None => (
+            None,
+            None,
+            None,
+            None,
+            StoredThemeState {
+                theme_source: None,
+                profile_theme: None,
+                allow_theme_copy: true,
+            },
+        ),
     };
     let moderation = state.moderation();
 
@@ -556,6 +729,17 @@ pub async fn put_profile(
         .bio
         .map(|s| s.trim().chars().take(240).collect::<String>())
         .filter(|s| !s.is_empty());
+
+    let resolved_theme = resolve_profile_theme_update(
+        IncomingThemeUpdate {
+            accent_hex: body.accent_hex,
+            theme_enabled: body.theme_enabled,
+            theme_source: body.theme_source,
+            profile_theme: body.profile_theme,
+            allow_theme_copy: body.allow_theme_copy,
+        },
+        stored_theme_state,
+    );
 
     // Restricted accounts may keep or clear, never set new content of that kind.
     let sets_new_text = (cleaned_name.is_some() && cleaned_name != stored_name)
@@ -578,27 +762,27 @@ pub async fn put_profile(
     let avatar = sanitize_if_new(body.avatar_data_url, stored_avatar, ProfileMediaKind::Avatar).await?;
     let banner = sanitize_if_new(body.banner_data_url, stored_banner, ProfileMediaKind::Banner).await?;
 
-    let row = sqlx::query_as::<_, ProfileRow>(
-        r#"
-        INSERT INTO account_profiles (
-            account_id, display_name, bio, avatar_data_url, banner_data_url, updated_at
-        )
-        VALUES ($1, $2, $3, $4, $5, NOW())
-        ON CONFLICT (account_id) DO UPDATE SET
-            display_name = EXCLUDED.display_name,
-            bio = EXCLUDED.bio,
-            avatar_data_url = EXCLUDED.avatar_data_url,
-            banner_data_url = EXCLUDED.banner_data_url,
-            updated_at = NOW()
-        RETURNING display_name, bio, avatar_data_url, banner_data_url
-        "#,
+    let profile_theme_json = resolved_theme
+        .profile_theme
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()?;
+
+    let row = profiles::upsert_own_profile(
+        &state.db,
+        UpsertOwnProfile {
+            account_id,
+            display_name: cleaned_name,
+            bio: cleaned_bio,
+            accent_hex: resolved_theme.accent_hex,
+            avatar_data_url: avatar,
+            banner_data_url: banner,
+            theme_enabled: resolved_theme.theme_enabled,
+            theme_source: resolved_theme.theme_source,
+            profile_theme_json,
+            allow_theme_copy: resolved_theme.allow_theme_copy,
+        },
     )
-    .bind(account_id)
-    .bind(cleaned_name)
-    .bind(cleaned_bio)
-    .bind(avatar)
-    .bind(banner)
-    .fetch_one(&state.db)
     .await?;
 
     state.caches.invalidate_ranking_prefs(account_id).await;
@@ -675,6 +859,7 @@ fn user_account_id(principal: &Principal) -> Result<i64, ServerError> {
 /// Per-viewer budgets per minute (stop ID sweeping and directory scraping).
 const PROFILE_VIEWS_PER_MINUTE: u32 = 90;
 const SEARCHES_PER_MINUTE: u32 = 40;
+const THEME_COPIES_PER_MINUTE: u32 = 40;
 /// `(bucket, viewer)` → (window start, uses in the window).
 type BudgetMap = HashMap<(&'static str, i64), (Instant, u32)>;
 static BUDGETS: Mutex<Option<BudgetMap>> = Mutex::new(None);
@@ -710,34 +895,102 @@ pub struct PublicProfilePayload {
     pub display_label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub official_name: Option<String>,
+    pub official_name_verified: bool,
     pub class_code: String,
     pub bio: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_theme: Option<ProfileThemePayload>,
+    pub allow_theme_copy: bool,
+    pub theme_copies_count: i32,
     pub avatar_url: Option<String>,
     pub banner_url: Option<String>,
     pub followers_count: i64,
     pub following_count: i64,
+    pub can_view_followers: bool,
+    pub can_view_following: bool,
+    #[serde(default)]
+    pub tags: Vec<AccountTagBadge>,
     pub relationship: RelationshipStatus,
     #[serde(default)]
     pub connections: Vec<crate::connections::PublicConnectionDto>,
 }
 
-/// GET /api/v1/profiles/{account_id}: a classmate's public profile.
-pub async fn get_public_profile(
+#[derive(Debug, Serialize)]
+pub struct ThemeCopyResponse {
+    pub copied: bool,
+    pub theme_copies_count: i32,
+}
+
+/// POST /api/v1/profiles/{account_id}/theme/copy — idempotently records adopting a classmate's profile theme.
+pub async fn post_copy_profile_theme(
     State(state): State<AppState>,
     DualAuth(principal): DualAuth,
     Path(account_id): Path<i64>,
 ) -> Result<Response, ServerError> {
     let viewer = user_account_id(&principal)?;
+    if viewer == account_id {
+        return Err(ServerError::with_user_message(
+            ErrorCode::InvalidParams,
+            "Você não pode copiar o seu próprio tema.",
+            "Cannot copy own profile theme",
+        ));
+    }
+    if !consume_budget("theme_copy", viewer, THEME_COPIES_PER_MINUTE) {
+        return Err(ServerError::rate_limited(
+            "Muitas cópias de tema em pouco tempo. Tente de novo em instantes.",
+            "Profile theme copy budget exceeded",
+        ));
+    }
+
+    let relationship = state.social().relationship(viewer, account_id).await?;
+    if relationship.blocked_by_me || relationship.blocked_me {
+        return Err(hidden());
+    }
+    let vis = profiles::visibility(&state.db, account_id).await?;
+    if !vis.profile_visible() && !relationship.is_friend {
+        return Err(hidden());
+    }
+
+    let row = profiles::public_profile(&state.db, account_id)
+        .await?
+        .ok_or_else(hidden)?;
+    let has_theme = row.theme_enabled
+        && (parse_stored_profile_theme(row.profile_theme_json).is_some()
+            || row.accent_hex.as_deref().and_then(sanitize_hex_color).is_some());
+    if !has_theme {
+        return Err(ServerError::with_user_message(
+            ErrorCode::NotFound,
+            "Este perfil não possui um tema ativo para copiar.",
+            "Profile has no active theme",
+        ));
+    }
+    if !row.allow_theme_copy {
+        return Err(ServerError::with_user_message(
+            ErrorCode::Forbidden,
+            "Este usuário não permite copiar o tema do perfil.",
+            "Profile owner disabled theme copying",
+        ));
+    }
+
+    let result = profiles::record_theme_copy(&state.db, account_id, viewer).await?;
+    Ok(ok_json(ThemeCopyResponse {
+        copied: result.copied,
+        theme_copies_count: result.theme_copies_count,
+    }))
+}
+
+/// GET /api/v1/profiles/{account_id}: a classmate's public profile.
+async fn load_visible_public_profile(
+    state: &AppState,
+    viewer: i64,
+    account_id: i64,
+) -> Result<PublicProfilePayload, ServerError> {
     let is_me = viewer == account_id;
     let relationship = state.social().relationship(viewer, account_id).await?;
     let vis = profiles::visibility(&state.db, account_id).await?;
     if !is_me {
-        if !consume_profile_view(viewer) {
-            return Err(ServerError::rate_limited(
-                "Muitos perfis abertos em pouco tempo. Tente de novo em instantes.",
-                "Profile view budget exceeded",
-            ));
-        }
         if relationship.blocked_by_me || relationship.blocked_me {
             return Err(hidden());
         }
@@ -749,9 +1002,10 @@ pub async fn get_public_profile(
     let row = profiles::public_profile(&state.db, account_id).await?.ok_or_else(hidden)?;
     let social_repo = state.social();
     let conn_repo = state.connections();
-    let (counts, connections) = tokio::try_join!(
+    let (counts, connections, tags) = tokio::try_join!(
         social_repo.follow_counts(account_id),
         conn_repo.list_public_for_account(account_id),
+        profiles::account_tags(&state.db, account_id),
     )?;
     let version = row.version.unwrap_or(0);
     let hide_name = row.hide_name.unwrap_or(false);
@@ -765,23 +1019,167 @@ pub async fn get_public_profile(
     let official_name = (!hide_name).then(|| {
         resolve_default_official_name(&row.nsac_email, row.verified_official_name.as_deref())
     });
+    let official_name_verified = !hide_name
+        && row
+            .verified_official_name
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
     let can_see_avatar = is_me || (!hide_name && (relationship.is_friend || vis.avatar_visible()));
-    Ok(ok_json(PublicProfilePayload {
+    let can_view_followers = is_me || vis.show_followers_list;
+    let can_view_following = is_me || vis.show_following_list;
+    let profile_theme = if row.theme_enabled {
+        parse_stored_profile_theme(row.profile_theme_json)
+            .or_else(|| row.accent_hex.as_deref().and_then(fallback_theme_from_accent))
+    } else {
+        None
+    };
+    let accent_hex = if row.theme_enabled {
+        profile_theme
+            .as_ref()
+            .map(|t| t.seed_hex.clone())
+            .or(row.accent_hex)
+    } else {
+        None
+    };
+    Ok(PublicProfilePayload {
         account_id,
         is_me,
         display_label,
         official_name,
+        official_name_verified,
         class_code: row.class_code.unwrap_or_else(|| "CTI".to_string()),
         bio: row.bio,
+        accent_hex,
+        profile_theme,
+        allow_theme_copy: row.allow_theme_copy,
+        theme_copies_count: row.theme_copies_count,
         avatar_url: (row.has_avatar && can_see_avatar).then(|| avatar_path(account_id, version)),
-        banner_url: row
-            .has_banner
+        banner_url: (row.has_banner && can_see_avatar)
             .then(|| format!("/api/v1/profiles/{account_id}/banner?v={version}")),
         followers_count: counts.followers_count,
         following_count: counts.following_count,
+        can_view_followers,
+        can_view_following,
+        tags: if is_me || !hide_name { tags } else { Vec::new() },
         relationship,
         connections,
-    }))
+    })
+}
+
+pub async fn get_public_profile(
+    State(state): State<AppState>,
+    DualAuth(principal): DualAuth,
+    Path(account_id): Path<i64>,
+) -> Result<Response, ServerError> {
+    let viewer = user_account_id(&principal)?;
+    if viewer != account_id && !consume_profile_view(viewer) {
+        return Err(ServerError::rate_limited(
+            "Muitos perfis abertos em pouco tempo. Tente de novo em instantes.",
+            "Profile view budget exceeded",
+        ));
+    }
+    let payload = load_visible_public_profile(&state, viewer, account_id).await?;
+    Ok(ok_json(payload))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchProfilesRequest {
+    pub account_ids: Vec<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchProfilesResponse {
+    pub profiles: Vec<PublicProfilePayload>,
+}
+
+pub async fn post_batch_profiles(
+    State(state): State<AppState>,
+    DualAuth(principal): DualAuth,
+    Json(body): Json<BatchProfilesRequest>,
+) -> Result<Response, ServerError> {
+    let viewer = user_account_id(&principal)?;
+    if !consume_profile_view(viewer) {
+        return Err(ServerError::rate_limited(
+            "Muitos perfis abertos em pouco tempo. Tente de novo em instantes.",
+            "Profile view budget exceeded",
+        ));
+    }
+
+    let mut unique_ids: Vec<i64> = Vec::with_capacity(body.account_ids.len().min(15));
+    for id in body.account_ids {
+        if id > 0 && !unique_ids.contains(&id) {
+            unique_ids.push(id);
+            if unique_ids.len() >= 15 {
+                break;
+            }
+        }
+    }
+
+    let futures = unique_ids
+        .into_iter()
+        .map(|id| load_visible_public_profile(&state, viewer, id));
+    let results = futures_util::future::join_all(futures).await;
+    let profiles: Vec<PublicProfilePayload> = results.into_iter().filter_map(Result::ok).collect();
+    Ok(ok_json(BatchProfilesResponse { profiles }))
+}
+
+/// GET /api/v1/profiles/{account_id}/followers
+pub async fn get_profile_followers(
+    State(state): State<AppState>,
+    DualAuth(principal): DualAuth,
+    Path(account_id): Path<i64>,
+) -> Result<Response, ServerError> {
+    serve_profile_follow_list(&state, &principal, account_id, ProfileFollowListKind::Followers).await
+}
+
+/// GET /api/v1/profiles/{account_id}/following
+pub async fn get_profile_following(
+    State(state): State<AppState>,
+    DualAuth(principal): DualAuth,
+    Path(account_id): Path<i64>,
+) -> Result<Response, ServerError> {
+    serve_profile_follow_list(&state, &principal, account_id, ProfileFollowListKind::Following).await
+}
+
+async fn serve_profile_follow_list(
+    state: &AppState,
+    principal: &Principal,
+    account_id: i64,
+    kind: ProfileFollowListKind,
+) -> Result<Response, ServerError> {
+    let viewer = user_account_id(principal)?;
+    let is_me = viewer == account_id;
+    if !is_me {
+        if !consume_profile_view(viewer) {
+            return Err(ServerError::rate_limited(
+                "Muitas consultas em pouco tempo. Tente de novo em instantes.",
+                "Profile follow list budget exceeded",
+            ));
+        }
+        let relationship = state.social().relationship(viewer, account_id).await?;
+        if relationship.blocked_by_me || relationship.blocked_me {
+            return Err(hidden());
+        }
+        let vis = profiles::visibility(&state.db, account_id).await?;
+        if !vis.profile_visible() && !relationship.is_friend {
+            return Err(hidden());
+        }
+        let allowed = match kind {
+            ProfileFollowListKind::Followers => vis.show_followers_list,
+            ProfileFollowListKind::Following => vis.show_following_list,
+        };
+        if !allowed {
+            return Err(ServerError::forbidden(
+                "Este usuário optou por ocultar esta lista.",
+            ));
+        }
+    }
+
+    let users = state
+        .social()
+        .list_profile_follow_list(viewer, account_id, kind)
+        .await?;
+    Ok(ok_json(serde_json::json!({ "users": users })))
 }
 
 /// GET /api/v1/profiles/{account_id}/avatar
@@ -821,8 +1219,7 @@ async fn serve_image(
         if !rel.is_friend {
             let owner = profiles::visibility(&state.db, account_id).await?;
             let allowed = match kind {
-                ProfileImage::Avatar => owner.avatar_visible(),
-                ProfileImage::Banner => owner.profile_visible(),
+                ProfileImage::Avatar | ProfileImage::Banner => owner.avatar_visible(),
             };
             if !allowed {
                 return Err(hidden());
@@ -993,9 +1390,17 @@ pub struct UpdatePrivacyRequest {
     pub discoverable: Option<bool>,
     #[serde(default)]
     pub invisible: Option<bool>,
+    #[serde(default)]
+    pub public_profile: Option<bool>,
+    #[serde(default)]
+    pub show_avatar: Option<bool>,
+    #[serde(default)]
+    pub show_followers_list: Option<bool>,
+    #[serde(default)]
+    pub show_following_list: Option<bool>,
 }
 
-/// PUT /api/v1/account/privacy — "be found in search" and invisible mode (account-wide).
+/// PUT /api/v1/account/privacy — account-wide exposure & social list visibility settings.
 pub async fn put_privacy(
     State(state): State<AppState>,
     DualAuth(principal): DualAuth,
@@ -1004,7 +1409,15 @@ pub async fn put_privacy(
     let account_id = user_account_id(&principal)?;
     let prefs = state
         .ranking()
-        .set_privacy(account_id, body.discoverable, body.invisible)
+        .set_privacy(
+            account_id,
+            body.discoverable,
+            body.invisible,
+            body.public_profile,
+            body.show_avatar,
+            body.show_followers_list,
+            body.show_following_list,
+        )
         .await?;
     state.caches.invalidate_ranking_prefs(account_id).await;
     state.caches.invalidate_all_rankings().await;
@@ -1026,5 +1439,88 @@ mod tests {
         assert_eq!(name_match_score("Gabriel Camaforte", &q("abriel")), None, "no mid-word match");
         assert_eq!(name_match_score("Gabriel Camaforte", &q("gab silva")), None, "every word must match");
         assert_eq!(name_match_score("Gabriel", &q("  ")), None);
+    }
+
+    #[test]
+    fn resolve_profile_theme_update_syncs_accent_hex_and_preserves_legacy_clients() {
+        let rich = ProfileThemePayload {
+            v: 1,
+            name: Some("Neon".to_string()),
+            seed_hex: "#10a37f".to_string(),
+            palette_style: "expressive".to_string(),
+            contrast_level: 0.4,
+            chroma_scale: 1.3,
+            hue_shift: 12.0,
+            tone_shift: -5.0,
+            harmonize_grades: true,
+        };
+
+        // New client enabling rich theme syncs accent_hex automatically.
+        let enabled = resolve_profile_theme_update(
+            IncomingThemeUpdate {
+                accent_hex: None,
+                theme_enabled: Some(true),
+                theme_source: Some("theme".to_string()),
+                profile_theme: Some(rich.clone()),
+                allow_theme_copy: Some(false),
+            },
+            StoredThemeState {
+                theme_source: None,
+                profile_theme: None,
+                allow_theme_copy: true,
+            },
+        );
+        assert!(enabled.theme_enabled);
+        assert_eq!(enabled.accent_hex.as_deref(), Some("#10A37F"));
+        assert_eq!(enabled.theme_source.as_deref(), Some("theme"));
+        assert!(!enabled.allow_theme_copy);
+        assert_eq!(
+            enabled.profile_theme.as_ref().map(|t| t.palette_style.as_str()),
+            Some("expressive")
+        );
+
+        // New client disabling theme clears accent_hex even if accent_hex was sent.
+        let disabled = resolve_profile_theme_update(
+            IncomingThemeUpdate {
+                accent_hex: Some("#10A37F".to_string()),
+                theme_enabled: Some(false),
+                theme_source: None,
+                profile_theme: None,
+                allow_theme_copy: None,
+            },
+            StoredThemeState {
+                theme_source: enabled.theme_source.clone(),
+                profile_theme: enabled.profile_theme.clone(),
+                allow_theme_copy: enabled.allow_theme_copy,
+            },
+        );
+        assert!(!disabled.theme_enabled);
+        assert_eq!(disabled.accent_hex, None);
+        assert!(!disabled.allow_theme_copy);
+        assert!(disabled.profile_theme.is_some());
+
+        // Legacy client sending only accent_hex enables a fidelity fallback theme and preserves allow_theme_copy.
+        let legacy = resolve_profile_theme_update(
+            IncomingThemeUpdate {
+                accent_hex: Some("#ff8800".to_string()),
+                theme_enabled: None,
+                theme_source: None,
+                profile_theme: None,
+                allow_theme_copy: None,
+            },
+            StoredThemeState {
+                theme_source: None,
+                profile_theme: None,
+                allow_theme_copy: true,
+            },
+        );
+        assert!(legacy.theme_enabled);
+        assert_eq!(legacy.accent_hex.as_deref(), Some("#FF8800"));
+        assert_eq!(legacy.theme_source.as_deref(), Some("theme"));
+        assert!(legacy.allow_theme_copy);
+        assert_eq!(
+            legacy.profile_theme.as_ref().map(|t| t.palette_style.as_str()),
+            Some("fidelity")
+        );
     }
 }

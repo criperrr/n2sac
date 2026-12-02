@@ -96,6 +96,7 @@ fn make_lab_config(
             )),
             oauth_token_url: Some(format!("{fcm_server_uri}/oauth2/token")),
         },
+        web_push: nsac_server::web_push::WebPushConfig::disabled(),
         cache: CacheConfig {
             boletim_ttl_secs: 300,
             snapshot_ttl_secs: 300,

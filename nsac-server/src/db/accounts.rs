@@ -22,6 +22,34 @@ pub fn normalize_class_code(raw: &str) -> Option<String> {
     }
 }
 
+/// Returns `true` if `incoming` should replace `existing` on `accounts.class_code`.
+/// Prevents raw NSAC boletim codes (`INI1`, `INI2`, `INI3`) from downgrading an
+/// already-resolved INI A/B subclass (`INI1A`, `INI1B`, `INI2A`, `INI2B`, `INI3A`, `INI3B`)
+/// for the same grade level.
+pub fn should_replace_class_code(existing: Option<&str>, incoming: &str) -> bool {
+    let incoming_norm = incoming.trim().to_ascii_uppercase();
+    if incoming_norm.is_empty() {
+        return false;
+    }
+    let Some(existing_raw) = existing else {
+        return true;
+    };
+    let existing_norm = existing_raw.trim().to_ascii_uppercase();
+    if existing_norm.is_empty() {
+        return true;
+    }
+    if existing_norm.len() == 5
+        && existing_norm.starts_with("INI")
+        && matches!(existing_norm.as_bytes()[3], b'1'..=b'3')
+        && existing_norm.ends_with(['A', 'B'])
+        && incoming_norm.len() == 4
+        && incoming_norm == existing_norm[..4]
+    {
+        return false;
+    }
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSummary {
     pub id: i64,
@@ -153,7 +181,13 @@ impl AccountRepo {
             ON CONFLICT (nsac_email) DO UPDATE SET
                 nsac_pass_enc = EXCLUDED.nsac_pass_enc,
                 nsac_cookies_enc = EXCLUDED.nsac_cookies_enc,
-                class_code = COALESCE(EXCLUDED.class_code, accounts.class_code),
+                class_code = CASE
+                    WHEN EXCLUDED.class_code IS NULL THEN accounts.class_code
+                    WHEN accounts.class_code ~ '^INI[1-3][AB]$'
+                         AND EXCLUDED.class_code = LEFT(accounts.class_code, 4)
+                    THEN accounts.class_code
+                    ELSE EXCLUDED.class_code
+                END,
                 fcm_token = COALESCE(EXCLUDED.fcm_token, accounts.fcm_token),
                 discord_id = COALESCE(EXCLUDED.discord_id, accounts.discord_id),
                 active = TRUE,
@@ -308,7 +342,13 @@ impl AccountRepo {
         let res = sqlx::query(
             r#"
             UPDATE accounts
-            SET class_code = $2, updated_at = $3
+            SET class_code = CASE
+                    WHEN accounts.class_code ~ '^INI[1-3][AB]$'
+                         AND $2 = LEFT(accounts.class_code, 4)
+                    THEN accounts.class_code
+                    ELSE $2
+                END,
+                updated_at = $3
             WHERE id = $1
             "#,
         )

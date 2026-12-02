@@ -86,6 +86,7 @@ pub struct Config {
     pub nsac_max_concurrent_requests: usize,
     pub sentinel: SentinelConfig,
     pub fcm: FcmConfig,
+    pub web_push: crate::web_push::WebPushConfig,
     pub cache: CacheConfig,
 }
 
@@ -111,6 +112,7 @@ impl fmt::Debug for Config {
             )
             .field("sentinel", &self.sentinel)
             .field("fcm", &self.fcm)
+            .field("web_push", &self.web_push)
             .field("cache", &self.cache)
             .finish()
     }
@@ -499,6 +501,34 @@ impl Config {
         let snapshot_ttl_secs = parse_u64_min(&lookup, &["CACHE_SNAPSHOT_TTL_SECS"], 300, 0)?;
         let auth_ttl_secs = parse_u64_min(&lookup, &["CACHE_AUTH_TTL_SECS"], 0, 0)?;
 
+        let vapid_public_key = non_empty(&lookup, &["VAPID_PUBLIC_KEY"]).map(|(_, v)| v);
+        let vapid_private_key =
+            non_empty(&lookup, &["VAPID_PRIVATE_KEY"]).map(|(_, v)| Zeroizing::new(v));
+        let vapid_subject = non_empty(&lookup, &["VAPID_SUBJECT"]).map(|(_, v)| v);
+        let web_push_public_origin = non_empty(
+            &lookup,
+            &["WEB_PUSH_PUBLIC_ORIGIN", "OAUTH_PUBLIC_BASE_URL"],
+        )
+        .map(|(_, v)| v.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "https://notebook-server.tailddd6bf.ts.net".to_string());
+
+        let web_push_enabled = match non_empty(&lookup, &["WEB_PUSH_ENABLED"]) {
+            Some((name, val)) => parse_bool(name, &val)?,
+            None => vapid_private_key.is_some() && vapid_subject.is_some(),
+        };
+        if web_push_enabled {
+            if vapid_private_key.is_none() {
+                return Err(ConfigError::MissingVar {
+                    name: "VAPID_PRIVATE_KEY",
+                });
+            }
+            if vapid_subject.is_none() {
+                return Err(ConfigError::MissingVar {
+                    name: "VAPID_SUBJECT",
+                });
+            }
+        }
+
         Ok(Self {
             http_bind,
             rust_log,
@@ -530,6 +560,14 @@ impl Config {
                 base_url: fcm_base_url,
                 endpoint_url: fcm_endpoint_url,
                 oauth_token_url: fcm_oauth_token_url,
+            },
+            web_push: crate::web_push::WebPushConfig {
+                enabled: web_push_enabled,
+                vapid_public_key,
+                vapid_private_key,
+                vapid_subject,
+                public_origin: web_push_public_origin,
+                allow_insecure_test_endpoints: false,
             },
             cache: CacheConfig {
                 boletim_ttl_secs,

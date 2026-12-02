@@ -11,12 +11,16 @@ use sqlx::PgPool;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::{CacheConfig, Config};
-use crate::db::{AccountRepo, AuthRepo, BoletimRepo, RankingRepo, SentinelRepo, SnapshotRepo, SocialRepo};
+use crate::db::{
+    AccountRepo, AuthRepo, BoletimRepo, RankingRepo, SentinelRepo, SnapshotRepo, SocialRepo,
+    WebPushRepo,
+};
 use crate::error::ServerError;
 use crate::fcm::FcmClient;
 use crate::ports::{Clock, HeuristicObserver, SystemClock};
 use crate::realtime::ClassroomRealtimeHub;
 use crate::sentinel::SentinelHeuristic;
+use crate::web_push::WebPushClient;
 
 #[derive(Clone)]
 pub struct NsacSemaphore {
@@ -311,6 +315,7 @@ pub struct AppState {
     pub crypto: CryptoService,
     pub nsac: NsacClient,
     pub fcm: FcmClient,
+    pub web_push: WebPushClient,
     pub clock: Arc<dyn Clock>,
     pub heuristic: Arc<dyn HeuristicObserver>,
     pub caches: AppCaches,
@@ -331,6 +336,7 @@ impl AppState {
             Duration::from_secs(config.nsac_timeout_secs),
         )?;
         let fcm = FcmClient::new(config.fcm.clone())?;
+        let web_push = WebPushClient::new(config.web_push.clone())?;
         let caches = AppCaches::new(config.cache);
         let semaphore = NsacSemaphore::new(config.nsac_max_concurrent_requests);
 
@@ -340,6 +346,7 @@ impl AppState {
             crypto,
             nsac,
             fcm,
+            web_push,
             clock,
             heuristic,
             caches,
@@ -392,11 +399,19 @@ impl AppState {
         crate::db::FeedbackRepo::new(self.db.clone())
     }
 
+    pub fn surveys(&self) -> crate::db::SurveyRepo {
+        crate::db::SurveyRepo::new(self.db.clone())
+    }
+
     pub fn classrooms(&self) -> crate::db::classrooms::ClassroomsRepo {
         crate::db::classrooms::ClassroomsRepo::new(self.db.clone())
     }
 
     pub fn connections(&self) -> crate::db::ConnectionRepo {
         crate::db::ConnectionRepo::new(self.db.clone())
+    }
+
+    pub fn web_push_repo(&self) -> WebPushRepo {
+        WebPushRepo::new(self.db.clone())
     }
 }

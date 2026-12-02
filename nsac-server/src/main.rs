@@ -36,6 +36,32 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let fcm_client = FcmClient::new(config.fcm.clone())?;
     let state = AppState::with_default_ports(config, pool.clone())?;
     let seeded = seed_service_clients(&state).await?;
+    {
+        let state_bg = state.clone();
+        let sync_year = chrono::Datelike::year(&state.clock.now());
+        tokio::spawn(async move {
+            match state_bg
+                .ranking()
+                .sync_ini_ab_accounts_for_year(sync_year)
+                .await
+            {
+                Ok(updated) => {
+                    tracing::info!(
+                        school_year = sync_year,
+                        updated_accounts = updated,
+                        "Startup INI A/B subclass sync complete"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        school_year = sync_year,
+                        error = %err,
+                        "Startup INI A/B subclass sync failed"
+                    );
+                }
+            }
+        });
+    }
     let sentinel_handle = spawn_sentinel_worker(state.clone(), fcm_client.clone());
     let discord_handle = spawn_discord_bot(state.clone(), fcm_client);
     tracing::info!(

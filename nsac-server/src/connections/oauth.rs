@@ -550,13 +550,62 @@ pub async fn complete_oauth_callback(
 
 pub async fn complete_steam_openid_callback(
     query_pairs: &[(String, String)],
+    expected_state: &str,
 ) -> Result<VerifiedExternalAccount, ServerError> {
     let api_key = Zeroizing::new(
         env_non_empty("STEAM_WEB_API_KEY")
             .ok_or_else(|| ServerError::invalid_params("Steam OpenID não configurado."))?,
     );
-    let client = build_http_client()?;
 
+    let find_param = |key: &str| -> Option<&str> {
+        query_pairs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+
+    // 1. Validate OpenID 2.0 endpoint, return_to, signed fields, and claimed_id == identity.
+    let op_endpoint = find_param("openid.op_endpoint")
+        .ok_or_else(|| ServerError::invalid_params("openid.op_endpoint ausente."))?;
+    if op_endpoint != "https://steamcommunity.com/openid/login" {
+        return Err(ServerError::invalid_params("Provedor OpenID inválido."));
+    }
+
+    let expected_return_to = format!("{}?state={expected_state}", callback_url_for(ConnectionProvider::Steam)?);
+    let return_to = find_param("openid.return_to")
+        .ok_or_else(|| ServerError::invalid_params("openid.return_to ausente."))?;
+    if return_to != expected_return_to {
+        return Err(ServerError::invalid_params("openid.return_to não corresponde ao callback esperado."));
+    }
+
+    let signed = find_param("openid.signed")
+        .ok_or_else(|| ServerError::invalid_params("openid.signed ausente."))?;
+    let signed_fields: Vec<&str> = signed.split(',').map(str::trim).collect();
+    for required in ["claimed_id", "identity", "return_to", "response_nonce", "op_endpoint"] {
+        if !signed_fields.contains(&required) {
+            return Err(ServerError::invalid_params(format!(
+                "Campo obrigatório '{required}' não foi assinado pela Steam."
+            )));
+        }
+    }
+
+    let claimed_id = find_param("openid.claimed_id")
+        .ok_or_else(|| ServerError::invalid_params("SteamID ausente na resposta."))?;
+    let identity = find_param("openid.identity")
+        .ok_or_else(|| ServerError::invalid_params("openid.identity ausente."))?;
+    if claimed_id != identity {
+        return Err(ServerError::invalid_params("claimed_id e identity divergem."));
+    }
+
+    let steam_id = claimed_id
+        .strip_prefix("https://steamcommunity.com/openid/id/")
+        .or_else(|| claimed_id.strip_prefix("http://steamcommunity.com/openid/id/"))
+        .filter(|s| s.len() == 17 && s.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| ServerError::invalid_params("SteamID64 inválido."))?
+        .to_string();
+
+    // 2. Direct check_authentication verification with Steam.
+    let client = build_http_client()?;
     let mut verify_form: Vec<(String, String)> = query_pairs
         .iter()
         .filter(|(k, _)| k.starts_with("openid."))
@@ -582,25 +631,13 @@ pub async fn complete_steam_openid_callback(
         .await
         .map_err(|_| ServerError::internal("Resposta inválida da Steam."))?;
 
-    if !body.contains("is_valid:true") {
+    if !body.lines().any(|line| line.trim() == "is_valid:true") {
         return Err(ServerError::invalid_params(
             "Assinatura OpenID da Steam inválida ou expirada.",
         ));
     }
 
-    let claimed_id = query_pairs
-        .iter()
-        .find(|(k, _)| k == "openid.claimed_id")
-        .map(|(_, v)| v.as_str())
-        .ok_or_else(|| ServerError::invalid_params("SteamID ausente na resposta."))?;
-
-    let steam_id = claimed_id
-        .rsplit('/')
-        .next()
-        .filter(|s| s.chars().all(|c| c.is_ascii_digit()) && s.len() >= 15)
-        .ok_or_else(|| ServerError::invalid_params("SteamID64 inválido."))?
-        .to_string();
-
+    // 3. Fetch public persona name & profile URL via Steam Web API.
     let summary_url = format!(
         "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v0002/?key={}&steamids={}",
         api_key.as_str(),

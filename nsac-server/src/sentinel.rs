@@ -707,6 +707,20 @@ async fn maybe_probe_ini_ab_anchor(state: &AppState, class_code: &str, account_i
                             {
                                 Ok(_) => {
                                     state.caches.invalidate_all_rankings().await;
+                                    let sync_year = chrono::Datelike::year(&now);
+                                    if let Err(err) = state
+                                        .ranking()
+                                        .sync_ini_ab_accounts_for_year(sync_year)
+                                        .await
+                                    {
+                                        tracing::debug!(
+                                            class_code,
+                                            account_id,
+                                            school_year = sync_year,
+                                            error = %err,
+                                            "Failed to sync INI A/B subclasses after sentinel probe"
+                                        );
+                                    }
                                     tracing::info!(
                                         class_code,
                                         account_id,
@@ -1081,8 +1095,19 @@ pub async fn poll_due_classes_once(
                 (class_subjects.clone(), class_bimesters.clone())
             };
 
-            // Immediately dispatch high-priority FCM push for this student (if enabled in prefs).
-            if let Some(token) = student.fcm_token.as_deref().filter(|t| !t.is_empty()) {
+            // Immediately dispatch high-priority FCM + Web Push for this student (if enabled in prefs).
+            let has_fcm = student.fcm_token.as_deref().is_some_and(|t| !t.is_empty());
+            let web_subs = if state.web_push.is_enabled() {
+                state
+                    .web_push_repo()
+                    .list_for_account(student.id)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+
+            if has_fcm || !web_subs.is_empty() {
                 let grades_push_ok = state
                     .classrooms()
                     .is_grades_push_enabled(student.id)
@@ -1091,31 +1116,67 @@ pub async fn poll_due_classes_once(
                 if !grades_push_ok {
                     continue;
                 }
-                match fcm
-                    .send_grade_notification_detailed(
-                        token,
-                        &class_state.class_code,
-                        &student_subjects,
-                        &student_bimesters,
-                        &personal_highlights,
-                    )
-                    .await
-                {
-                    Ok(FcmDeliveryOutcome::Delivered { .. }) => {
-                        report.fcm_delivered += 1;
-                        class_fcm_sent += 1;
+
+                if let Some(token) = student.fcm_token.as_deref().filter(|t| !t.is_empty()) {
+                    match fcm
+                        .send_grade_notification_detailed(
+                            token,
+                            &class_state.class_code,
+                            &student_subjects,
+                            &student_bimesters,
+                            &personal_highlights,
+                        )
+                        .await
+                    {
+                        Ok(FcmDeliveryOutcome::Delivered { .. }) => {
+                            report.fcm_delivered += 1;
+                            class_fcm_sent += 1;
+                        }
+                        Ok(FcmDeliveryOutcome::Unregistered) => {
+                            let _ = state
+                                .accounts()
+                                .update_fcm_token(student.id, None, now)
+                                .await;
+                            report.fcm_unregistered_cleared += 1;
+                        }
+                        Ok(FcmDeliveryOutcome::TransientFailure { .. }) | Err(_) => {
+                            report.fcm_failed += 1;
+                        }
+                        Ok(FcmDeliveryOutcome::Disabled) => {}
                     }
-                    Ok(FcmDeliveryOutcome::Unregistered) => {
-                        let _ = state
-                            .accounts()
-                            .update_fcm_token(student.id, None, now)
-                            .await;
-                        report.fcm_unregistered_cleared += 1;
+                }
+
+                let wp_repo = state.web_push_repo();
+                for sub in &web_subs {
+                    let target = crate::web_push::WebPushTarget {
+                        endpoint: &sub.endpoint,
+                        p256dh: &sub.p256dh,
+                        auth: &sub.auth,
+                        supports_declarative: sub.supports_declarative,
+                    };
+                    match state
+                        .web_push
+                        .send_grade_notification_detailed(
+                            &target,
+                            &class_state.class_code,
+                            &student_subjects,
+                            &student_bimesters,
+                            &personal_highlights,
+                        )
+                        .await
+                    {
+                        Ok(crate::web_push::WebPushDeliveryOutcome::Delivered { .. }) => {
+                            let _ = wp_repo.mark_delivery_success(sub.id, now).await;
+                        }
+                        Ok(crate::web_push::WebPushDeliveryOutcome::Gone { .. }) => {
+                            let _ = wp_repo.delete_by_endpoint_any(&sub.endpoint).await;
+                        }
+                        Ok(crate::web_push::WebPushDeliveryOutcome::TransientFailure { .. })
+                        | Err(_) => {
+                            let _ = wp_repo.mark_delivery_failure(sub.id).await;
+                        }
+                        Ok(crate::web_push::WebPushDeliveryOutcome::Disabled) => {}
                     }
-                    Ok(FcmDeliveryOutcome::TransientFailure { .. }) | Err(_) => {
-                        report.fcm_failed += 1;
-                    }
-                    Ok(FcmDeliveryOutcome::Disabled) => {}
                 }
             }
         }
@@ -1272,7 +1333,18 @@ pub async fn handle_manual_refresh_class_change(
             (class_subjects.clone(), class_bimesters.clone())
         };
 
-        if let Some(token) = student.fcm_token.as_deref().filter(|t| !t.is_empty()) {
+        let has_fcm = student.fcm_token.as_deref().is_some_and(|t| !t.is_empty());
+        let web_subs = if state.web_push.is_enabled() {
+            state
+                .web_push_repo()
+                .list_for_account(student.id)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if has_fcm || !web_subs.is_empty() {
             let grades_push_ok = state
                 .classrooms()
                 .is_grades_push_enabled(student.id)
@@ -1281,21 +1353,55 @@ pub async fn handle_manual_refresh_class_change(
             if !grades_push_ok {
                 continue;
             }
-            if let Ok(FcmDeliveryOutcome::Unregistered) = state
-                .fcm
-                .send_grade_notification_detailed(
-                    token,
-                    &class_code,
-                    &student_subjects,
-                    &student_bimesters,
-                    &personal_highlights,
-                )
-                .await
+            if let Some(token) = student.fcm_token.as_deref().filter(|t| !t.is_empty())
+                && let Ok(FcmDeliveryOutcome::Unregistered) = state
+                    .fcm
+                    .send_grade_notification_detailed(
+                        token,
+                        &class_code,
+                        &student_subjects,
+                        &student_bimesters,
+                        &personal_highlights,
+                    )
+                    .await
             {
                 let _ = state
                     .accounts()
                     .update_fcm_token(student.id, None, now)
                     .await;
+            }
+
+            let wp_repo = state.web_push_repo();
+            for sub in &web_subs {
+                let target = crate::web_push::WebPushTarget {
+                    endpoint: &sub.endpoint,
+                    p256dh: &sub.p256dh,
+                    auth: &sub.auth,
+                    supports_declarative: sub.supports_declarative,
+                };
+                match state
+                    .web_push
+                    .send_grade_notification_detailed(
+                        &target,
+                        &class_code,
+                        &student_subjects,
+                        &student_bimesters,
+                        &personal_highlights,
+                    )
+                    .await
+                {
+                    Ok(crate::web_push::WebPushDeliveryOutcome::Delivered { .. }) => {
+                        let _ = wp_repo.mark_delivery_success(sub.id, now).await;
+                    }
+                    Ok(crate::web_push::WebPushDeliveryOutcome::Gone { .. }) => {
+                        let _ = wp_repo.delete_by_endpoint_any(&sub.endpoint).await;
+                    }
+                    Ok(crate::web_push::WebPushDeliveryOutcome::TransientFailure { .. })
+                    | Err(_) => {
+                        let _ = wp_repo.mark_delivery_failure(sub.id).await;
+                    }
+                    Ok(crate::web_push::WebPushDeliveryOutcome::Disabled) => {}
+                }
             }
         }
     }

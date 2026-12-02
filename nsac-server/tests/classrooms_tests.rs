@@ -60,6 +60,7 @@ fn build_test_config(db_url: String) -> Config {
             endpoint_url: None,
             oauth_token_url: None,
         },
+        web_push: nsac_server::web_push::WebPushConfig::disabled(),
         cache: CacheConfig {
             boletim_ttl_secs: 60,
             snapshot_ttl_secs: 60,

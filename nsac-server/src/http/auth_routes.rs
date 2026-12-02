@@ -112,6 +112,35 @@ pub async fn login(
             .await;
     }
 
+    let mut account = account;
+    if account
+        .class_code
+        .as_deref()
+        .is_some_and(|c| c.starts_with("INI"))
+        && let Some(latest_year) = canonical_boletim
+            .data
+            .iter()
+            .map(|y| i32::from(y.year))
+            .max()
+    {
+        match state.ranking().sync_ini_ab_accounts_for_year(latest_year).await {
+            Ok(updated) if updated > 0 => {
+                if let Ok(Some(refreshed)) = state.accounts().find_by_id(account.id).await {
+                    account = refreshed;
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(
+                    account_id = account.id,
+                    school_year = latest_year,
+                    error = %err,
+                    "Failed to sync INI A/B subclass on login"
+                );
+            }
+        }
+    }
+
     let etag = compute_strong_etag(&canonical_boletim)?;
     state
         .caches

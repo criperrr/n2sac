@@ -182,6 +182,12 @@ pub struct SendMessagePayload {
     pub rate_limit: ChatRateLimitStatus,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileFollowListKind {
+    Followers,
+    Following,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FollowCounts {
     pub followers_count: i64,
@@ -213,6 +219,7 @@ impl AccountSummarySqlRow {
             public_profile: self.public_profile.unwrap_or(false),
             discoverable: self.discoverable.unwrap_or(false),
             invisible: self.invisible.unwrap_or(false),
+            ..Visibility::default()
         }
     }
 
@@ -839,6 +846,91 @@ impl SocialRepo {
             blocked,
             conversations,
         })
+    }
+
+    /// Lists accepted followers or following of `target_account_id` from `viewer`'s perspective.
+    /// Excludes accounts blocked with `viewer` and `invisible` accounts (unless they are `viewer`
+    /// or mutual friends of `viewer`).
+    pub async fn list_profile_follow_list(
+        &self,
+        viewer: i64,
+        target_account_id: i64,
+        kind: ProfileFollowListKind,
+    ) -> Result<Vec<SocialUserSummary>, ServerError> {
+        let sql = match kind {
+            ProfileFollowListKind::Followers => {
+                r#"
+                SELECT
+                    a.id AS account_id, a.nsac_email, a.class_code,
+                    COALESCE(NULLIF(TRIM(rp.display_name), ''), NULLIF(TRIM(ap.display_name), '')) AS ranking_display_name,
+                    rp.opted_in, rp.hide_name, rp.show_avatar, rp.public_profile, rp.discoverable, rp.invisible,
+                    CASE WHEN ap.avatar_data_url IS NOT NULL THEN EXTRACT(EPOCH FROM ap.updated_at)::bigint END AS avatar_version,
+                    f.updated_at AS since
+                FROM social_follows f
+                JOIN accounts a ON a.id = f.follower_id AND a.active = TRUE
+                LEFT JOIN account_ranking_preferences rp ON rp.account_id = a.id
+                LEFT JOIN account_profiles ap ON ap.account_id = a.id
+                WHERE f.followee_id = $1 AND f.status = 'accepted'
+                ORDER BY f.updated_at DESC
+                LIMIT 200
+                "#
+            }
+            ProfileFollowListKind::Following => {
+                r#"
+                SELECT
+                    a.id AS account_id, a.nsac_email, a.class_code,
+                    COALESCE(NULLIF(TRIM(rp.display_name), ''), NULLIF(TRIM(ap.display_name), '')) AS ranking_display_name,
+                    rp.opted_in, rp.hide_name, rp.show_avatar, rp.public_profile, rp.discoverable, rp.invisible,
+                    CASE WHEN ap.avatar_data_url IS NOT NULL THEN EXTRACT(EPOCH FROM ap.updated_at)::bigint END AS avatar_version,
+                    f.updated_at AS since
+                FROM social_follows f
+                JOIN accounts a ON a.id = f.followee_id AND a.active = TRUE
+                LEFT JOIN account_ranking_preferences rp ON rp.account_id = a.id
+                LEFT JOIN account_profiles ap ON ap.account_id = a.id
+                WHERE f.follower_id = $1 AND f.status = 'accepted'
+                ORDER BY f.updated_at DESC
+                LIMIT 200
+                "#
+            }
+        };
+
+        let ((out_map, in_map), blocked_set, rows) = tokio::try_join!(
+            self.relationship_map_for(viewer),
+            self.blocked_peer_ids(viewer),
+            async {
+                sqlx::query_as::<_, AccountSummarySqlRow>(sql)
+                    .bind(target_account_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(ServerError::from)
+            }
+        )?;
+
+        Ok(rows
+            .into_iter()
+            .filter(|r| !blocked_set.contains(&r.account_id))
+            .filter_map(|r| {
+                let is_me = r.account_id == viewer;
+                let out_st = out_map
+                    .get(&r.account_id)
+                    .copied()
+                    .unwrap_or(FollowEdgeStatus::None);
+                let in_st = in_map
+                    .get(&r.account_id)
+                    .copied()
+                    .unwrap_or(FollowEdgeStatus::None);
+                let is_friend =
+                    out_st == FollowEdgeStatus::Accepted && in_st == FollowEdgeStatus::Accepted;
+                if r.invisible.unwrap_or(false) && !is_me && !is_friend {
+                    return None;
+                }
+                let mut summary = r.to_summary(out_st, in_st);
+                if is_me {
+                    summary.has_public_profile = true;
+                }
+                Some(summary)
+            })
+            .collect())
     }
 
     async fn list_conversations(
@@ -1668,6 +1760,8 @@ mod tests {
         public_profile: false,
         discoverable: false,
         invisible: false,
+        show_followers_list: true,
+        show_following_list: true,
     };
 
     #[test]
